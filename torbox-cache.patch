@@ -5942,10 +5942,10 @@ index a182457..f030f02 100644
  }
 diff --git a/lib/features/torbox_downloads/application/lite_torbox_cached_library.dart b/lib/features/torbox_downloads/application/lite_torbox_cached_library.dart
 new file mode 100644
-index 0000000..719234d
+index 0000000..3940b87
 --- /dev/null
 +++ b/lib/features/torbox_downloads/application/lite_torbox_cached_library.dart
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,92 @@
 +import '../../../models/torbox_torrent.dart';
 +
 +typedef TorboxLibraryPage = ({List<TorboxTorrent> torrents, bool hasMore});
@@ -5978,6 +5978,65 @@ index 0000000..719234d
 +    if (!result.hasMore) return cached;
 +  }
 +  throw StateError('Library scan exceeded its safety limit.');
++}
++
++/// A selected row carries its content identity as well as its provider ID.
++typedef CachedTorboxTarget = ({int id, String? hash});
++
++String cachedTorboxSelectionHash(TorboxTorrent torrent) =>
++    torrent.hash.trim().toLowerCase();
++
++/// Only explicitly selected, currently loaded, eligible rows are included.
++/// Newly paginated rows are never silently added to the selection.
++List<CachedTorboxTarget> selectedCachedTorboxTargets(
++  Iterable<TorboxTorrent> loaded,
++  Map<int, String> selected,
++) => [
++  for (final row in loaded)
++    if (row.id > 0 &&
++        row.isCachedOrCompleted &&
++        selected[row.id] == cachedTorboxSelectionHash(row))
++      (id: row.id, hash: selected[row.id]),
++];
++
++/// Fresh eligibility and identity must still match before a destructive
++/// request. A null hash is the existing clear-entire-library snapshot mode.
++bool matchesCachedTorboxTarget(
++  CachedTorboxTarget target,
++  TorboxTorrent? fresh,
++) =>
++    fresh != null &&
++    fresh.id == target.id &&
++    fresh.isCachedOrCompleted &&
++    (target.hash == null || cachedTorboxSelectionHash(fresh) == target.hash);
++
++/// Delete exactly the snapshot, one by one; never use provider-wide delete-all.
++/// The injected authorization check is repeated around every remote lookup,
++/// and the caller receives confirmed successes/skips for progress reporting.
++Future<void> deleteCachedTorboxTargets(
++  List<CachedTorboxTarget> targets, {
++  required Future<bool> Function() canContinue,
++  required Future<TorboxTorrent?> Function(int id) fetch,
++  required Future<void> Function(int id) delete,
++  required void Function(int id, bool deleted) onProcessed,
++}) async {
++  final ids = <int>{};
++  for (final target in targets) {
++    if (target.id <= 0 || !ids.add(target.id)) {
++      throw StateError('Invalid or repeated torrent selection.');
++    }
++  }
++  for (final target in targets) {
++    if (!await canContinue()) throw StateError('Account changed.');
++    final fresh = await fetch(target.id);
++    if (!await canContinue()) throw StateError('Account changed.');
++    if (!matchesCachedTorboxTarget(target, fresh)) {
++      onProcessed(target.id, false);
++      continue;
++    }
++    await delete(target.id);
++    onProcessed(target.id, true);
++  }
 +}
 diff --git a/lib/features/torbox_downloads/presentation/legacy_torbox/torbox_catalog_actions_composition.dart b/lib/features/torbox_downloads/presentation/legacy_torbox/torbox_catalog_actions_composition.dart
 index e26d7a4..de5f967 100644
@@ -6113,6 +6172,108 @@ index 9a114d6..9f8dce7 100644
          );
          final List<TorboxTorrent> batch = (result['torrents'] as List)
              .cast<TorboxTorrent>();
+diff --git a/lib/features/torbox_downloads/presentation/lite_torbox_cached_actions.dart b/lib/features/torbox_downloads/presentation/lite_torbox_cached_actions.dart
+new file mode 100644
+index 0000000..178cf61
+--- /dev/null
++++ b/lib/features/torbox_downloads/presentation/lite_torbox_cached_actions.dart
+@@ -0,0 +1,96 @@
++import 'package:flutter/material.dart';
++
++/// Native-styled actions for the cached library, without network or selection
++/// ownership. A null callback disables that action while a mutation is active.
++class LiteTorboxCachedActions extends StatelessWidget {
++  const LiteTorboxCachedActions({
++    super.key,
++    required this.selecting,
++    required this.selectedCount,
++    this.onSelect,
++    this.onClearAll,
++    this.onDone,
++    this.onSelectLoaded,
++    this.onDeselectAll,
++    this.onClearSelected,
++  });
++
++  final bool selecting;
++  final int selectedCount;
++  final VoidCallback? onSelect,
++      onClearAll,
++      onDone,
++      onSelectLoaded,
++      onDeselectAll,
++      onClearSelected;
++
++  @override
++  Widget build(BuildContext context) {
++    final scheme = Theme.of(context).colorScheme;
++    if (!selecting) {
++      return Row(
++        children: [
++          Expanded(
++            child: OutlinedButton.icon(
++              onPressed: onSelect,
++              icon: const Icon(Icons.checklist_rounded),
++              label: const Text('Select'),
++            ),
++          ),
++          const SizedBox(width: 8),
++          Expanded(
++            child: OutlinedButton.icon(
++              style: OutlinedButton.styleFrom(foregroundColor: scheme.error),
++              onPressed: onClearAll,
++              icon: const Icon(Icons.delete_sweep_outlined),
++              label: const Text('Clear all'),
++            ),
++          ),
++        ],
++      );
++    }
++    return Column(
++      mainAxisSize: MainAxisSize.min,
++      children: [
++        Row(
++          children: [
++            Text(
++              '$selectedCount selected',
++              style: Theme.of(context).textTheme.titleSmall,
++            ),
++            const Spacer(),
++            TextButton(onPressed: onDone, child: const Text('Done')),
++          ],
++        ),
++        Row(
++          children: [
++            Expanded(
++              child: TextButton(
++                onPressed: onSelectLoaded,
++                child: const Text('Select all loaded'),
++              ),
++            ),
++            Expanded(
++              child: TextButton(
++                onPressed: onDeselectAll,
++                child: const Text('Deselect all'),
++              ),
++            ),
++          ],
++        ),
++        SizedBox(
++          width: double.infinity,
++          child: FilledButton.icon(
++            style: FilledButton.styleFrom(
++              backgroundColor: scheme.error,
++              foregroundColor: scheme.onError,
++            ),
++            onPressed: onClearSelected,
++            icon: const Icon(Icons.delete_outline),
++            label: Text('Clear selected ($selectedCount)'),
++          ),
++        ),
++      ],
++    );
++  }
++}
 diff --git a/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart b/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart
 new file mode 100644
 index 0000000..681063b
@@ -10064,10 +10225,10 @@ index 9f3155b..2863903 100644
      _subRows.subtitleAutoSyncFocusNode.dispose();
 diff --git a/lib/screens/torbox/lite_torbox_library_screen.dart b/lib/screens/torbox/lite_torbox_library_screen.dart
 new file mode 100644
-index 0000000..757bd9f
+index 0000000..fd969fa
 --- /dev/null
 +++ b/lib/screens/torbox/lite_torbox_library_screen.dart
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,763 @@
 +import 'dart:async';
 +import 'package:flutter/material.dart';
 +import '../../models/torbox_torrent.dart';
@@ -10079,6 +10240,7 @@ index 0000000..757bd9f
 +import '../../features/sources/presentation/legacy_playback/provider_action_menu.dart';
 +import '../../features/torbox_downloads/application/lite_torbox_cached_library.dart';
 +import '../../features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart';
++import '../../features/torbox_downloads/presentation/lite_torbox_cached_actions.dart';
 +import '../../services/torbox_torrent_control_service.dart';
 +import '../../models/torbox_queued_torrent.dart';
 +import '../../services/profiles/profile_session_memory.dart';
@@ -10106,6 +10268,8 @@ index 0000000..757bd9f
 +  bool _moreTorrents = true, _moreQueued = true;
 +  bool _loadingTorrents = false, _loadingQueue = false, _keyLoading = true;
 +  bool _opening = false, _clearing = false;
++  bool _selectingCached = false;
++  final _selectedCached = <int, String>{};
 +  final _cachedScroll = ScrollController();
 +  String? _clearProgress;
 +  String? _key, _torrentError, _queueError;
@@ -10158,6 +10322,8 @@ index 0000000..757bd9f
 +    setState(() {
 +      _key = key;
 +      _keyLoading = false;
++      _selectingCached = false;
++      _selectedCached.clear();
 +      _torrents.clear();
 +      _queued.clear();
 +      _torrentOffset = 0;
@@ -10363,23 +10529,74 @@ index 0000000..757bd9f
 +    }
 +  }
 +
-+  Future<void> _clearCached() async {
++  bool _cachedSelected(TorboxTorrent torrent) =>
++      _selectedCached[torrent.id] == cachedTorboxSelectionHash(torrent);
++
++  void _toggleCachedSelection(TorboxTorrent torrent) {
++    if (!_current ||
++        !_selectingCached ||
++        _clearing ||
++        _opening ||
++        !torrent.isCachedOrCompleted ||
++        torrent.id <= 0)
++      return;
++    setState(() {
++      if (_cachedSelected(torrent)) {
++        _selectedCached.remove(torrent.id);
++      } else {
++        _selectedCached[torrent.id] = cachedTorboxSelectionHash(torrent);
++      }
++    });
++  }
++
++  void _setCachedSelectionMode(bool value) {
++    if (!_current || _clearing || _opening) return;
++    setState(() {
++      _selectingCached = value;
++      _selectedCached.clear();
++    });
++  }
++
++  void _selectLoadedCached() {
++    if (!_current || !_selectingCached || _clearing || _opening) return;
++    setState(() {
++      for (final torrent in _torrents.values) {
++        if (torrent.id > 0 && torrent.isCachedOrCompleted) {
++          _selectedCached[torrent.id] = cachedTorboxSelectionHash(torrent);
++        }
++      }
++    });
++  }
++
++  Future<void> _clearCached({bool onlySelected = false}) async {
 +    final key = _key;
 +    if (!_current || _busy || key == null) return;
++    // Freeze the exact confirmed selection before opening the confirmation.
++    final selected = onlySelected
++        ? selectedCachedTorboxTargets(_torrents.values, _selectedCached)
++        : null;
++    if (selected != null && selected.isEmpty) return;
 +    setState(() {
 +      _clearing = true;
 +      _clearProgress = null;
 +    });
-+    var deleted = 0, skipped = 0, total = 0;
++    var deleted = 0, skipped = 0, total = selected?.length ?? 0;
 +    var started = false;
 +    String? report;
 +    try {
 +      final confirmed = await showDialog<bool>(
 +        context: context,
 +        builder: (context) => AlertDialog(
-+          title: const Text('Clear all cached torrents?'),
-+          content: const Text(
-+            'Remove all cached and completed torrents from your TorBox cloud library, including items not loaded yet. Queued or processing torrents and files already downloaded to this device will not be deleted. Downloads still using these cloud files may be interrupted. This cannot be undone.',
++          title: Text(
++            onlySelected
++                ? 'Clear $total selected torrent${total == 1 ? '' : 's'}?'
++                : 'Clear all cached torrents?',
++          ),
++          content: Text(
++            (onlySelected
++                    ? 'Remove only these $total selected cached torrents from your TorBox cloud library. '
++                    : 'Remove all cached and completed torrents from your TorBox cloud library, including items not loaded yet. ') +
++                'Queued or processing torrents and files already downloaded to this device will not be deleted. Downloads still using these cloud files may be interrupted. This cannot be undone.',
 +          ),
 +          actions: [
 +            TextButton(
@@ -10392,55 +10609,69 @@ index 0000000..757bd9f
 +                foregroundColor: Theme.of(context).colorScheme.onError,
 +              ),
 +              onPressed: () => Navigator.pop(context, true),
-+              child: const Text('Clear all'),
++              child: Text(onlySelected ? 'Clear selected' : 'Clear all'),
 +            ),
 +          ],
 +        ),
 +      );
 +      if (confirmed != true || !await _sameAccount(key)) return;
 +      started = true;
-+      if (_current)
-+        setState(() => _clearProgress = 'Reading entire cached library…');
-+      final ids = await collectCachedTorboxIds((offset, limit) async {
-+        if (!await _sameAccount(key)) throw StateError('Account changed.');
-+        final result = await TorboxService.getTorrents(
-+          key,
-+          offset: offset,
-+          limit: limit,
-+          includeIncomplete: true,
-+        ).timeout(const Duration(seconds: 35));
-+        return (
-+          torrents: (result['torrents'] as List).cast<TorboxTorrent>(),
-+          hasMore: result['hasMore'] == true,
-+        );
-+      }, canContinue: () => _activeKey(key));
-+      total = ids.length;
-+      for (final id in ids) {
-+        if (!await _sameAccount(key)) throw StateError('Account changed.');
-+        if (_current)
-+          setState(
-+            () => _clearProgress = 'Clearing ${deleted + skipped}/$total…',
-+          );
-+        // Recheck each ID before deletion; never use the provider's global
-+        // delete-all endpoint, which would also remove unfinished torrents.
-+        final result = await TorboxService.getTorrents(
-+          key,
-+          torrentId: id,
-+          includeIncomplete: true,
-+        ).timeout(const Duration(seconds: 35));
-+        if (!await _sameAccount(key)) throw StateError('Account changed.');
-+        final fresh = result['torrent'] as TorboxTorrent?;
-+        if (fresh == null || fresh.id != id || !fresh.isCachedOrCompleted) {
-+          skipped++;
-+          continue;
++      List<CachedTorboxTarget> targets;
++      if (selected != null) {
++        targets = selected;
++      } else {
++        if (_current) {
++          setState(() => _clearProgress = 'Reading entire cached library…');
 +        }
-+        await TorboxTorrentControlService.deleteTorrent(
++        final ids = await collectCachedTorboxIds((offset, limit) async {
++          if (!await _sameAccount(key)) throw StateError('Account changed.');
++          final result = await TorboxService.getTorrents(
++            key,
++            offset: offset,
++            limit: limit,
++            includeIncomplete: true,
++          ).timeout(const Duration(seconds: 35));
++          return (
++            torrents: (result['torrents'] as List).cast<TorboxTorrent>(),
++            hasMore: result['hasMore'] == true,
++          );
++        }, canContinue: () => _activeKey(key));
++        targets = [for (final id in ids) (id: id, hash: null)];
++      }
++      total = targets.length;
++      if (_current) {
++        setState(() => _clearProgress = 'Clearing 0/$total…');
++      }
++      await deleteCachedTorboxTargets(
++        targets,
++        canContinue: () => _sameAccount(key),
++        fetch: (id) async {
++          final result = await TorboxService.getTorrents(
++            key,
++            torrentId: id,
++            includeIncomplete: true,
++          ).timeout(const Duration(seconds: 35));
++          return result['torrent'] as TorboxTorrent?;
++        },
++        delete: (id) => TorboxTorrentControlService.deleteTorrent(
 +          apiKey: key,
 +          torrentId: id,
-+        ).timeout(const Duration(seconds: 35));
-+        deleted++;
-+        if (_current) setState(() => _torrents.remove(id));
-+      }
++        ).timeout(const Duration(seconds: 35)),
++        onProcessed: (id, success) {
++          if (success) {
++            deleted++;
++          } else {
++            skipped++;
++          }
++          if (_current) {
++            setState(() {
++              if (success) _torrents.remove(id);
++              _selectedCached.remove(id);
++              _clearProgress = 'Clearing ${deleted + skipped}/$total…';
++            });
++          }
++        },
++      );
 +      report =
 +          'Cleared $deleted cached torrent${deleted == 1 ? '' : 's'}.${skipped > 0 ? ' $skipped no longer eligible.' : ''}';
 +    } catch (_) {
@@ -10458,6 +10689,34 @@ index 0000000..757bd9f
 +        _schedulePagination();
 +      }
 +    }
++  }
++
++  Widget _cachedActions(List<TorboxTorrent> cached) {
++    final selectedCount = selectedCachedTorboxTargets(
++      cached,
++      _selectedCached,
++    ).length;
++    return LiteTorboxCachedActions(
++      selecting: _selectingCached,
++      selectedCount: selectedCount,
++      onSelect: _clearing || _opening || cached.isEmpty
++          ? null
++          : () => _setCachedSelectionMode(true),
++      onClearAll: _busy || (cached.isEmpty && !_moreTorrents)
++          ? null
++          : () => _clearCached(),
++      onDone: _clearing ? null : () => _setCachedSelectionMode(false),
++      onSelectLoaded:
++          _clearing || cached.isEmpty || selectedCount == cached.length
++          ? null
++          : _selectLoadedCached,
++      onDeselectAll: _clearing || selectedCount == 0
++          ? null
++          : () => setState(_selectedCached.clear),
++      onClearSelected: _busy || selectedCount == 0
++          ? null
++          : () => _clearCached(onlySelected: true),
++    );
 +  }
 +
 +  Widget _cachedTab() {
@@ -10509,6 +10768,10 @@ index 0000000..757bd9f
 +                return Card(
 +                  key: ValueKey(torrent.id),
 +                  child: ListTile(
++                    selected: _selectingCached && _cachedSelected(torrent),
++                    selectedTileColor: Theme.of(
++                      context,
++                    ).colorScheme.primary.withValues(alpha: 0.08),
 +                    leading: TorboxLibraryPreviewThumbnail(
 +                      torrent: torrent,
 +                      apiKey: key,
@@ -10529,18 +10792,29 @@ index 0000000..757bd9f
 +                    subtitle: Text(
 +                      '${Formatters.formatFileSize(torrent.size)} · Cached',
 +                    ),
-+                    trailing: IconButton(
-+                      tooltip: 'Preview',
-+                      icon: const Icon(Icons.video_library_outlined),
-+                      onPressed: _opening || _clearing
-+                          ? null
-+                          : () => _previewTorrent(torrent),
-+                    ),
++                    trailing: _selectingCached
++                        ? Checkbox(
++                            value: _cachedSelected(torrent),
++                            onChanged: _clearing || _opening
++                                ? null
++                                : (_) => _toggleCachedSelection(torrent),
++                          )
++                        : IconButton(
++                            tooltip: 'Preview',
++                            icon: const Icon(Icons.video_library_outlined),
++                            onPressed: _opening || _clearing
++                                ? null
++                                : () => _previewTorrent(torrent),
++                          ),
 +                    onTap: _opening || _clearing
 +                        ? null
++                        : _selectingCached
++                        ? () => _toggleCachedSelection(torrent)
 +                        : () => _openTorrent(torrent),
 +                    onLongPress: _opening || _clearing
 +                        ? null
++                        : _selectingCached
++                        ? () => _toggleCachedSelection(torrent)
 +                        : () => _previewTorrent(torrent),
 +                  ),
 +                );
@@ -10560,19 +10834,7 @@ index 0000000..757bd9f
 +                  const SizedBox(height: 8),
 +                  Text(_clearProgress!),
 +                ],
-+                SizedBox(
-+                  width: double.infinity,
-+                  child: OutlinedButton.icon(
-+                    style: OutlinedButton.styleFrom(
-+                      foregroundColor: Theme.of(context).colorScheme.error,
-+                    ),
-+                    onPressed: _busy || (cached.isEmpty && !_moreTorrents)
-+                        ? null
-+                        : _clearCached,
-+                    icon: const Icon(Icons.delete_sweep_outlined),
-+                    label: const Text('Clear all'),
-+                  ),
-+                ),
++                _cachedActions(cached),
 +              ],
 +            ),
 +          ),
@@ -18098,6 +18360,112 @@ index 0000000..61d54db
 +    expect(TorboxQueuedTorrent.fromJson({
 +      'id': '99', 'name': 'Original', 'name_override': 'Custom',
 +    }).name, 'Custom');
++  });
++}
+diff --git a/test/features/torbox_downloads/lite_torbox_selection_test.dart b/test/features/torbox_downloads/lite_torbox_selection_test.dart
+new file mode 100644
+index 0000000..a918ff3
+--- /dev/null
++++ b/test/features/torbox_downloads/lite_torbox_selection_test.dart
+@@ -0,0 +1,100 @@
++import 'package:debrify/features/torbox_downloads/application/lite_torbox_cached_library.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:debrify/models/torbox_torrent.dart';
++
++TorboxTorrent row(int id, String state, {String? hash}) =>
++    TorboxTorrent.fromJson({
++      'id': id,
++      'hash': hash ?? 'hash$id',
++      'name': 'Movie $id',
++      'created_at': '2026-01-01T00:00:00Z',
++      'updated_at': '2026-01-01T00:00:00Z',
++      'download_state': state,
++    });
++void check(bool condition, String reason) {
++  if (!condition) throw StateError(reason);
++}
++
++void main() {
++  test('selected cache deletion targets only confirmed eligible rows', () async {
++    final loaded = [
++      row(1, 'cached'),
++      row(2, 'completed'),
++      row(3, 'downloading'),
++      row(4, 'cached'),
++      row(5, 'cached'),
++    ];
++    final selected = <int, String>{
++      1: 'hash1',
++      2: 'hash2',
++      3: 'hash3',
++      4: 'wrong-hash',
++      6: 'hash6',
++    };
++    final targets = selectedCachedTorboxTargets(loaded, selected);
++    check(
++      targets.map((t) => t.id).join(',') == '1,2',
++      'selection must exclude processing, stale, unloaded and unselected rows',
++    );
++    final fetched = <int>[], deleted = <int>[], skipped = <int>[];
++    await deleteCachedTorboxTargets(
++      targets,
++      canContinue: () async => true,
++      fetch: (id) async {
++        fetched.add(id);
++        return id == 2 ? row(2, 'downloading') : row(1, 'cached');
++      },
++      delete: (id) async {
++        deleted.add(id);
++      },
++      onProcessed: (id, ok) {
++        if (!ok) skipped.add(id);
++      },
++    );
++    check(
++      fetched.join(',') == '1,2' &&
++          deleted.join(',') == '1' &&
++          skipped.join(',') == '2',
++      'only eligible selected IDs can be deleted',
++    );
++    check(
++      !matchesCachedTorboxTarget((
++        id: 1,
++        hash: 'hash1',
++      ), row(1, 'cached', hash: 'other')),
++      'ID reuse must not delete different media',
++    );
++    bool active = true, rejected = false;
++    try {
++      await deleteCachedTorboxTargets(
++        targets,
++        canContinue: () async => active,
++        fetch: (id) async {
++          active = false;
++          return row(id, 'cached');
++        },
++        delete: (id) async {
++          throw StateError('unauthorized delete');
++        },
++        onProcessed: (_, __) {},
++      );
++    } on StateError catch (e) {
++      rejected = e.message == 'Account changed.';
++    }
++    check(rejected, 'account change must stop before delete');
++    // Duplicate IDs fail closed before any lookup/deletion.
++    bool duplicateRejected = false;
++    try {
++      await deleteCachedTorboxTargets(
++        [targets.first, targets.first],
++        canContinue: () async => true,
++        fetch: (_) async => throw StateError('unexpected fetch'),
++        delete: (_) async => throw StateError('unexpected delete'),
++        onProcessed: (_, __) {},
++      );
++    } on StateError catch (e) {
++      duplicateRejected = e.message == 'Invalid or repeated torrent selection.';
++    }
++    check(duplicateRejected, 'duplicate selection must fail before mutation');
 +  });
 +}
 diff --git a/test/features/torbox_downloads/presentation/legacy_torbox/torbox_actions_test.dart b/test/features/torbox_downloads/presentation/legacy_torbox/torbox_actions_test.dart
