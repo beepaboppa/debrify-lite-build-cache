@@ -1841,6 +1841,75 @@ index 0000000..0d5b09b
 +    ),
 +  );
 +}
+diff --git a/lib/features/download_queue/presentation/queue_preview_thumbnail.dart b/lib/features/download_queue/presentation/queue_preview_thumbnail.dart
+new file mode 100644
+index 0000000..e4da3b6
+--- /dev/null
++++ b/lib/features/download_queue/presentation/queue_preview_thumbnail.dart
+@@ -0,0 +1,63 @@
++import 'package:flutter/material.dart';
++
++import '../../../models/playlist_entry.dart';
++import '../../../services/download_service.dart';
++import '../../../services/lite_preview_cache.dart';
++import '../../../services/profiles/profile_session_memory.dart';
++import '../../sources/presentation/debrid_frame_preview.dart';
++
++/// A silent, automatically animated tile. Reuses the same ordered sampling,
++/// settings, disk cache and native video-output lifecycle as source popups.
++class QueuePreviewThumbnail extends StatelessWidget {
++  const QueuePreviewThumbnail({
++    super.key,
++    required this.taskId,
++    required this.recordId,
++    required this.filename,
++    this.metadata,
++  });
++
++  final String taskId;
++  final String recordId;
++  final String filename;
++  final String? metadata;
++
++  @override
++  Widget build(BuildContext context) {
++    final owner = ProfileSessionMemory.captureOwner();
++    final entry = PlaylistEntry(url: '', title: filename, provider: 'direct');
++    bool active() =>
++        context.mounted && owner == ProfileSessionMemory.captureOwner();
++
++    return SizedBox(
++      width: 104,
++      height: 60,
++      child: DebridFramePreview(
++        key: ValueKey(recordId),
++        entry: entry,
++        inline: true,
++        cacheKeyForClip: (ms) => downloadPreviewCacheKey(
++          entry,
++          ms,
++          recordId: recordId,
++          metadata: metadata,
++        ),
++        resolvePreviewEntry: () async {
++          if (!active()) return null;
++          // This existing read-only resolver chooses the finished local file
++          // or a fresh authenticated remote URL. Never open a partial file.
++          final source = await DownloadService.instance.resolveQueuePlayback(
++            taskId,
++          );
++          if (!active()) return null;
++          return PlaylistEntry(
++            url: source.url,
++            title: filename,
++            provider: 'direct',
++            httpHeaders: source.headers,
++          );
++        },
++      ),
++    );
++  }
++}
 diff --git a/lib/features/merged_detail/presentation/legacy_merged_detail/merged_ambient_still.dart b/lib/features/merged_detail/presentation/legacy_merged_detail/merged_ambient_still.dart
 index 24d9773..d835ae2 100644
 --- a/lib/features/merged_detail/presentation/legacy_merged_detail/merged_ambient_still.dart
@@ -2898,11 +2967,56 @@ index 66d5737..e2f2c00 100644
        return SettingsSection(
          title: '',
          accentColor: t.danger,
+diff --git a/lib/features/sources/application/inline_preview_queue.dart b/lib/features/sources/application/inline_preview_queue.dart
+new file mode 100644
+index 0000000..4085a8e
+--- /dev/null
++++ b/lib/features/sources/application/inline_preview_queue.dart
+@@ -0,0 +1,23 @@
++import 'dart:async';
++
++/// Inline thumbnails may all display caches concurrently, but only one may
++/// collect missing samples at a time. Waiting tiles don't consume a video
++/// output, and retired tiles never start a queued decode.
++class InlinePreviewQueue {
++  Future<void> _tail = Future<void>.value();
++
++  Future<void> run({
++    required bool Function() isActive,
++    required Future<void> Function() collect,
++  }) async {
++    final previous = _tail;
++    final released = Completer<void>();
++    _tail = released.future;
++    try {
++      await previous;
++      if (isActive()) await collect();
++    } finally {
++      released.complete();
++    }
++  }
++}
 diff --git a/lib/features/sources/data/provider_source_actions.dart b/lib/features/sources/data/provider_source_actions.dart
-index ae2bcf6..65afb8b 100644
+index ae2bcf6..c7af863 100644
 --- a/lib/features/sources/data/provider_source_actions.dart
 +++ b/lib/features/sources/data/provider_source_actions.dart
-@@ -235,14 +235,17 @@ class ProviderSourceActions {
+@@ -91,6 +91,7 @@ class ProviderSourceActions {
+     List<PlaylistEntry> entries, {
+     required String provider,
+     required String torrentName,
++    String? Function(PlaylistEntry)? metadataForEntry,
+   }) => _owned(() async {
+     var queued = 0;
+     for (final entry in entries) {
+@@ -104,6 +105,7 @@ class ProviderSourceActions {
+           provider: provider,
+           fileName: entry.title,
+           torrentName: torrentName,
++          meta: metadataForEntry?.call(entry),
+         );
+         queued++;
+       } catch (_) {}
+@@ -235,14 +237,19 @@ class ProviderSourceActions {
            (await TorboxStorage.getTorboxApiKey(canContinue: () => isCurrent)) ??
            '';
        _check();
@@ -2922,7 +3036,9 @@ index ae2bcf6..65afb8b 100644
 +      );
 +      _check();
 +      if (response['success'] != true &&
-+          !response['error'].toString().toUpperCase().contains('ALREADY_ADDED')) {
++          !response['error'].toString().toUpperCase().contains(
++            'ALREADY_ADDED',
++          )) {
 +        throw Exception(TorboxService.createTorrentError(response));
 +      }
      } else if (provider == 'premiumize') {
@@ -3162,10 +3278,10 @@ index d2b1495..b1327bb 100644
  }
 diff --git a/lib/features/sources/presentation/debrid_frame_preview.dart b/lib/features/sources/presentation/debrid_frame_preview.dart
 new file mode 100644
-index 0000000..da3e3f8
+index 0000000..cdb8fdf
 --- /dev/null
 +++ b/lib/features/sources/presentation/debrid_frame_preview.dart
-@@ -0,0 +1,1524 @@
+@@ -0,0 +1,1632 @@
 +import 'dart:async';
 +import 'dart:typed_data';
 +import 'package:flutter/material.dart';
@@ -3189,6 +3305,7 @@ index 0000000..da3e3f8
 +import '../../../widgets/video_output_lease.dart';
 +import '../../player_launch/data/entry_url_resolver.dart';
 +import '../../player_launch/models/video_player_launch_args.dart';
++import '../application/inline_preview_queue.dart';
 +import '../data/provider_source_actions.dart';
 +import '../data/source_acquisition.dart';
 +import '../data/source_magnet.dart';
@@ -3362,6 +3479,7 @@ index 0000000..da3e3f8
 +          url: entry.url,
 +          fileName: entry.title,
 +          headers: entry.httpHeaders,
++          meta: previewDownloadMetadata(entry),
 +          torrentName: title,
 +          canContinue: active,
 +        );
@@ -3370,6 +3488,7 @@ index 0000000..da3e3f8
 +            [entry],
 +            provider: entry.provider ?? 'torbox',
 +            torrentName: title,
++            metadataForEntry: previewDownloadMetadata,
 +          ) >
 +          0) {
 +        queued.add(previewFileNameKey(entry.title));
@@ -3494,10 +3613,14 @@ index 0000000..da3e3f8
 +    required this.entry,
 +    this.onFailure,
 +    this.cacheAlias,
++    this.inline = false,
++    this.cacheKeyForClip,
 +    this.resolvePreviewEntry,
 +  });
 +  final PlaylistEntry entry;
 +  final String? cacheAlias;
++  final bool inline;
++  final String Function(int clipMs)? cacheKeyForClip;
 +  final Future<PlaylistEntry?> Function()? resolvePreviewEntry;
 +  final ValueChanged<String>? onFailure;
 +  @override
@@ -3542,18 +3665,24 @@ index 0000000..da3e3f8
 +
 +  @override
 +  Widget build(BuildContext context) {
-+    final visible = (ModalRoute.of(context)?.isCurrent ?? true) && _foreground;
++    final visible =
++        (ModalRoute.of(context)?.isCurrent ?? true) &&
++        _foreground &&
++        TickerMode.of(context);
 +    return FutureBuilder<PreviewPlaybackSettings>(
 +      future: _settings,
 +      builder: (context, snapshot) {
 +        final settings = snapshot.data;
 +        if (settings == null) return _placeholder(loading: true);
-+        if (settings.motion && !visible) return _placeholder();
++        if ((widget.inline || settings.motion) && !visible)
++          return _placeholder();
 +        return _DebridPreviewDecoder(
 +          entry: widget.entry,
 +          settings: settings,
 +          onFailure: widget.onFailure,
 +          cacheAlias: widget.cacheAlias,
++          inline: widget.inline,
++          cacheKeyForClip: widget.cacheKeyForClip,
 +          resolvePreviewEntry: widget.resolvePreviewEntry,
 +        );
 +      },
@@ -3562,18 +3691,23 @@ index 0000000..da3e3f8
 +}
 +
 +/// A single silent decoder, used either for cached stills or for actual
-+/// live motion samples. Only the active popup may hold its video output.
++/// live motion samples. Visible inline tiles share a serial collection queue;
++/// the native output lease also protects the full player and popups.
 +class _DebridPreviewDecoder extends StatefulWidget {
 +  const _DebridPreviewDecoder({
 +    required this.entry,
 +    required this.settings,
 +    this.onFailure,
 +    this.cacheAlias,
++    this.inline = false,
++    this.cacheKeyForClip,
 +    this.resolvePreviewEntry,
 +  });
 +  final PlaylistEntry entry;
 +  final PreviewPlaybackSettings settings;
 +  final String? cacheAlias;
++  final bool inline;
++  final String Function(int clipMs)? cacheKeyForClip;
 +  final Future<PlaylistEntry?> Function()? resolvePreviewEntry;
 +  final ValueChanged<String>? onFailure;
 +  @override
@@ -3583,11 +3717,14 @@ index 0000000..da3e3f8
 +class _DebridPreviewDecoderState extends State<_DebridPreviewDecoder> {
 +  final _owner = ProfileSessionMemory.captureOwner();
 +  final _cache = LitePreviewCache();
-+  late final _cacheKey = previewCacheKey(
-+    widget.entry,
-+    widget.settings.clipMs,
-+    alias: widget.cacheAlias,
-+  );
++  static final _inlineQueue = InlinePreviewQueue();
++  late final _cacheKey =
++      widget.cacheKeyForClip?.call(widget.settings.clipMs) ??
++      previewCacheKey(
++        widget.entry,
++        widget.settings.clipMs,
++        alias: widget.cacheAlias,
++      );
 +  Map<int, List<Uint8List>> _cachedClips = {};
 +  Uint8List? _cachedFrame;
 +  bool _captureInFlight = false;
@@ -4129,63 +4266,22 @@ index 0000000..da3e3f8
 +        _startCachedPlayback();
 +      }
 +      if (_cacheComplete) return;
-+      _status(
-+        _cachedClips.isNotEmpty
-+            ? 'Fetching missing preview samples…'
-+            : 'Resolving streaming link…',
-+      );
-+      var e = widget.entry;
-+      // Resolve a source only for a cache miss or an incomplete Discover preview.
-+      if (widget.cacheAlias != null &&
-+          e.provider == 'direct' &&
-+          e.url.isEmpty) {
-+        final resolve = widget.resolvePreviewEntry;
-+        if (resolve == null) throw StateError('No preview source available');
-+        final resolved = await _whileOpen(
-+          resolve(),
-+          const Duration(seconds: 90),
++      if (widget.inline) {
++        _status('Waiting for preview decoder…');
++        await _inlineQueue.run(
++          isActive: () => _active,
++          collect: () async {
++            // A preceding tile or popup might have finished this source while
++            // we waited. Read the disk again before making a network request.
++            final latest = await _cache.readIndexed(_cacheKey);
++            if (!_active) return;
++            setState(() => _cachedClips.addAll(latest));
++            _tryAdvance();
++            if (!_cacheComplete) await _collectMissing();
++          },
 +        );
-+        if (!_active) return;
-+        if (resolved == null) throw StateError('No preview source available');
-+        e = resolved;
-+      }
-+      final url = await _whileOpen(
-+        EntryUrlResolver.resolveEntryUrl(
-+          e,
-+          VideoPlayerLaunchArgs(
-+            videoUrl: e.url,
-+            title: e.title,
-+            httpHeaders: e.httpHeaders,
-+          ),
-+          canContinue: () => _active,
-+        ),
-+        const Duration(seconds: 30),
-+      );
-+      if (!_active) return;
-+      if (url.isEmpty) throw StateError('Empty streaming link');
-+      String? hardwareError;
-+      for (final software in [false, true]) {
-+        if (!_active || _cacheComplete) break;
-+        try {
-+          await _decode(url, e, software: software);
-+          // Normal completion with inaccessible targets is not a codec error.
-+          break;
-+        } catch (error) {
-+          if (_cacheComplete) break;
-+          final detail =
-+              '${_stage.replaceAll('…', '')}: ${previewErrorDetail(error)}';
-+          if (software) {
-+            throw StateError(
-+              hardwareError == null || hardwareError == detail
-+                  ? detail
-+                  : '$detail\nFirst attempt: $hardwareError',
-+            );
-+          }
-+          if (_stage == 'Initializing media engine…' ||
-+              _stage == 'Waiting for video output…')
-+            rethrow;
-+          hardwareError = detail;
-+        }
++      } else {
++        await _collectMissing();
 +      }
 +    } catch (error) {
 +      final detail = previewErrorDetail(error);
@@ -4202,6 +4298,70 @@ index 0000000..da3e3f8
 +        if (_cachedClips.isEmpty) widget.onFailure?.call(failure);
 +        // Never restart or wrap a partial sequence when loading stops.
 +        _tryAdvance();
++      }
++    }
++  }
++
++  Future<void> _collectMissing() async {
++    _status(
++      _cachedClips.isNotEmpty
++          ? 'Fetching missing preview samples…'
++          : 'Resolving streaming link…',
++    );
++    var e = widget.entry;
++    // Resolve an inline queue or Discover placeholder only on a cache miss.
++    // Preserve the existing provider-native resolution for real popup entries.
++    if (e.url.isEmpty &&
++        (widget.inline ||
++            (widget.cacheAlias != null && e.provider == 'direct'))) {
++      final resolve = widget.resolvePreviewEntry;
++      if (resolve == null) throw StateError('No preview source available');
++      final resolved = await _whileOpen(resolve(), const Duration(seconds: 90));
++      if (!_active) return;
++      if (resolved == null) throw StateError('No preview source available');
++      e = resolved;
++    }
++    // Queue playback has already resolved an authenticated media source.
++    // Let the native player follow redirects, without an extra URL lookup
++    // or putting signed download URLs into redirect diagnostics.
++    final url = widget.inline && e.url.isNotEmpty
++        ? e.url
++        : await _whileOpen(
++            EntryUrlResolver.resolveEntryUrl(
++              e,
++              VideoPlayerLaunchArgs(
++                videoUrl: e.url,
++                title: e.title,
++                httpHeaders: e.httpHeaders,
++              ),
++              canContinue: () => _active,
++            ),
++            const Duration(seconds: 30),
++          );
++    if (!_active) return;
++    if (url.isEmpty) throw StateError('Empty streaming link');
++    String? hardwareError;
++    for (final software in [false, true]) {
++      if (!_active || _cacheComplete) break;
++      try {
++        await _decode(url, e, software: software);
++        // Normal completion with inaccessible targets is not a codec error.
++        break;
++      } catch (error) {
++        if (_cacheComplete) break;
++        final detail =
++            '${_stage.replaceAll('…', '')}: ${previewErrorDetail(error)}';
++        if (software) {
++          throw StateError(
++            hardwareError == null || hardwareError == detail
++                ? detail
++                : '$detail\nFirst attempt: $hardwareError',
++          );
++        }
++        if (_stage == 'Initializing media engine…' ||
++            _stage == 'Waiting for video output…')
++          rethrow;
++        hardwareError = detail;
 +      }
 +    }
 +  }
@@ -4243,38 +4403,147 @@ index 0000000..da3e3f8
 +                      _cachedFrame!,
 +                      fit: BoxFit.contain,
 +                      gaplessPlayback: true,
-+                      cacheWidth: 800,
++                      cacheWidth: widget.inline ? 320 : 800,
 +                    ),
 +            ),
-+            if (_cachedFrame == null)
-+              Center(
-+                child: SingleChildScrollView(
-+                  padding: const EdgeInsets.all(12),
-+                  child: Column(
-+                    mainAxisSize: MainAxisSize.min,
-+                    children: [
-+                      if (_running)
-+                        const CircularProgressIndicator(color: Colors.white),
-+                      const SizedBox(height: 8),
-+                      Text(
-+                        _done ? (_error ?? 'Preview unavailable') : _stage,
-+                        textAlign: TextAlign.center,
-+                        style: const TextStyle(color: Colors.white),
-+                      ),
-+                      if (_done)
-+                        TextButton(
-+                          onPressed: () => _sample(preservePlayback: true),
-+                          child: const Text('Retry missing samples'),
++            if (widget.inline) ...[
++              if (_cachedFrame == null)
++                Center(
++                  child: _running
++                      ? const SizedBox(
++                          width: 18,
++                          height: 18,
++                          child: CircularProgressIndicator(
++                            strokeWidth: 2,
++                            color: Colors.white,
++                          ),
++                        )
++                      : const Icon(Icons.movie_outlined, color: Colors.white70),
++                ),
++              if (_done && !_cacheComplete)
++                Positioned(
++                  top: 0,
++                  right: 0,
++                  child: Tooltip(
++                    message: _error ?? 'Retry missing preview samples',
++                    child: InkWell(
++                      onTap: () => _sample(preservePlayback: true),
++                      child: const Padding(
++                        padding: EdgeInsets.all(5),
++                        child: Icon(
++                          Icons.refresh,
++                          size: 18,
++                          color: Colors.white,
 +                        ),
-+                    ],
++                      ),
++                    ),
 +                  ),
 +                ),
-+              )
-+            else if (_waitingForNext && !_cacheComplete)
-+              Align(
-+                alignment: Alignment.bottomLeft,
-+                child: Padding(
-+                  padding: const EdgeInsets.only(left: 8, bottom: 8),
++              if (_cachedClips.isNotEmpty)
++                Positioned(
++                  bottom: 2,
++                  right: 2,
++                  child: DecoratedBox(
++                    decoration: BoxDecoration(
++                      color: Colors.black54,
++                      borderRadius: BorderRadius.circular(4),
++                    ),
++                    child: Padding(
++                      padding: const EdgeInsets.symmetric(
++                        horizontal: 4,
++                        vertical: 1,
++                      ),
++                      child: Text(
++                        '${_cachedClips.length}/$previewFrameCount',
++                        style: const TextStyle(
++                          color: Colors.white,
++                          fontSize: 10,
++                        ),
++                      ),
++                    ),
++                  ),
++                ),
++            ] else ...[
++              if (_cachedFrame == null)
++                Center(
++                  child: SingleChildScrollView(
++                    padding: const EdgeInsets.all(12),
++                    child: Column(
++                      mainAxisSize: MainAxisSize.min,
++                      children: [
++                        if (_running)
++                          const CircularProgressIndicator(color: Colors.white),
++                        const SizedBox(height: 8),
++                        Text(
++                          _done ? (_error ?? 'Preview unavailable') : _stage,
++                          textAlign: TextAlign.center,
++                          style: const TextStyle(color: Colors.white),
++                        ),
++                        if (_done)
++                          TextButton(
++                            onPressed: () => _sample(preservePlayback: true),
++                            child: const Text('Retry missing samples'),
++                          ),
++                      ],
++                    ),
++                  ),
++                )
++              else if (_waitingForNext && !_cacheComplete)
++                Align(
++                  alignment: Alignment.bottomLeft,
++                  child: Padding(
++                    padding: const EdgeInsets.only(left: 8, bottom: 8),
++                    child: DecoratedBox(
++                      decoration: BoxDecoration(
++                        color: Colors.black54,
++                        borderRadius: BorderRadius.circular(8),
++                      ),
++                      child: Padding(
++                        padding: const EdgeInsets.symmetric(
++                          horizontal: 6,
++                          vertical: 3,
++                        ),
++                        child: Text(
++                          _running
++                              ? 'Waiting for ${_waitingForSlot + 1}/$previewFrameCount…'
++                              : 'Paused at ${_displayedSlot + 1}/$previewFrameCount',
++                          style: const TextStyle(
++                            color: Colors.white,
++                            fontSize: 11,
++                          ),
++                        ),
++                      ),
++                    ),
++                  ),
++                ),
++              if (_cachedClips.isNotEmpty && _cachedFrame != null)
++                Positioned(
++                  top: 4,
++                  right: 4,
++                  child: IconButton(
++                    tooltip: _cacheComplete
++                        ? 'Refresh preview'
++                        : 'Complete preview',
++                    color: Colors.white,
++                    style: IconButton.styleFrom(
++                      backgroundColor: Colors.black54,
++                    ),
++                    onPressed: _running
++                        ? null
++                        : (_cacheComplete
++                              ? _refreshPreview
++                              : () => _sample(preservePlayback: true)),
++                    icon: Icon(
++                      _cacheComplete
++                          ? Icons.refresh
++                          : Icons.cloud_download_outlined,
++                    ),
++                  ),
++                ),
++              if (_cachedClips.isNotEmpty)
++                Positioned(
++                  right: 8,
++                  bottom: 8,
 +                  child: DecoratedBox(
 +                    decoration: BoxDecoration(
 +                      color: Colors.black54,
@@ -4286,9 +4555,7 @@ index 0000000..da3e3f8
 +                        vertical: 3,
 +                      ),
 +                      child: Text(
-+                        _running
-+                            ? 'Waiting for ${_waitingForSlot + 1}/$previewFrameCount…'
-+                            : 'Paused at ${_displayedSlot + 1}/$previewFrameCount',
++                        '${_running && !_cacheComplete ? "Caching" : "Cached"} · ${_cachedClips.length}/$previewFrameCount',
 +                        style: const TextStyle(
 +                          color: Colors.white,
 +                          fontSize: 11,
@@ -4297,50 +4564,7 @@ index 0000000..da3e3f8
 +                    ),
 +                  ),
 +                ),
-+              ),
-+            if (_cachedClips.isNotEmpty && _cachedFrame != null)
-+              Positioned(
-+                top: 4,
-+                right: 4,
-+                child: IconButton(
-+                  tooltip: _cacheComplete
-+                      ? 'Refresh preview'
-+                      : 'Complete preview',
-+                  color: Colors.white,
-+                  style: IconButton.styleFrom(backgroundColor: Colors.black54),
-+                  onPressed: _running
-+                      ? null
-+                      : (_cacheComplete
-+                            ? _refreshPreview
-+                            : () => _sample(preservePlayback: true)),
-+                  icon: Icon(
-+                    _cacheComplete
-+                        ? Icons.refresh
-+                        : Icons.cloud_download_outlined,
-+                  ),
-+                ),
-+              ),
-+            if (_cachedClips.isNotEmpty)
-+              Positioned(
-+                right: 8,
-+                bottom: 8,
-+                child: DecoratedBox(
-+                  decoration: BoxDecoration(
-+                    color: Colors.black54,
-+                    borderRadius: BorderRadius.circular(8),
-+                  ),
-+                  child: Padding(
-+                    padding: const EdgeInsets.symmetric(
-+                      horizontal: 6,
-+                      vertical: 3,
-+                    ),
-+                    child: Text(
-+                      '${_running && !_cacheComplete ? "Caching" : "Cached"} · ${_cachedClips.length}/$previewFrameCount',
-+                      style: const TextStyle(color: Colors.white, fontSize: 11),
-+                    ),
-+                  ),
-+                ),
-+              ),
++            ],
 +          ],
 +        ),
 +      ),
@@ -6406,10 +6630,10 @@ index 0000000..1818485
 +  String get identity => id != null ? 'id:$id' : '$hash:$name';
 +}
 diff --git a/lib/screens/downloads_screen.dart b/lib/screens/downloads_screen.dart
-index 8ae3548..77a3186 100644
+index 8ae3548..ca119e9 100644
 --- a/lib/screens/downloads_screen.dart
 +++ b/lib/screens/downloads_screen.dart
-@@ -9,7 +9,15 @@ import '../utils/app_storage.dart';
+@@ -9,7 +9,16 @@ import '../utils/app_storage.dart';
  import 'package:flutter/services.dart';
  
  import '../services/analytics_service.dart';
@@ -6417,6 +6641,7 @@ index 8ae3548..77a3186 100644
 +import 'torbox/lite_torbox_library_screen.dart';
  import '../services/download_service.dart';
 +import '../features/download_queue/download_file_access.dart';
++import '../features/download_queue/presentation/queue_preview_thumbnail.dart';
 +import '../features/download_queue/application/download_cast_controller.dart';
 +import '../features/download_queue/data/download_cast_volume_preference.dart';
 +import '../features/download_queue/presentation/download_cast_screen.dart';
@@ -6425,7 +6650,7 @@ index 8ae3548..77a3186 100644
  import '../theme/app_theme_scope.dart';
  import '../services/android_native_downloader.dart';
  import '../services/main_page_bridge.dart';
-@@ -35,6 +43,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -35,6 +44,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
    List<TaskRecord> _records = [];
    Map<String, DownloadRecordDetails> _recordDetails = {};
    bool _loading = true;
@@ -6433,46 +6658,61 @@ index 8ae3548..77a3186 100644
  
    // Live progress snapshots keyed by taskId to show speed/ETA/sizes
    final Map<String, TaskProgressUpdate> _progressByTaskId = {};
-@@ -252,10 +261,125 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -252,10 +262,140 @@ class _DownloadsScreenState extends State<DownloadsScreen>
      await _refresh();
    }
  
 +  // Each record is its own entry, even when its metadata references a pack.
 +  // Keep the original pack UI on other platforms.
-+  Widget _buildFlatDownloadList(List<TorrentDownloadGroup> groups) {
++  Widget _buildFlatDownloadList(
++    List<TorrentDownloadGroup> groups, {
++    required int tabIndex,
++  }) {
 +    if (groups.isEmpty) return const Center(child: Text('No downloads'));
 +    final orderedPlayable = [
 +      for (final group in groups)
 +        for (final item in group.items)
-+          if ((canAccessDownloadedFile(item.record.status,
-+              moveProgress: _moveProgressByTaskId[item.record.task.taskId],
-+              moveFailed: _moveFailed.contains(item.record.task.taskId)) &&
-+              isDownloadedMedia(item.record.task.filename)) ||
-+              canPreviewRemoteFile(item.record.status, item.record.task.filename))
++          if ((canAccessDownloadedFile(
++                    item.record.status,
++                    moveProgress:
++                        _moveProgressByTaskId[item.record.task.taskId],
++                    moveFailed: _moveFailed.contains(item.record.task.taskId),
++                  ) &&
++                  isDownloadedMedia(item.record.task.filename)) ||
++              canPreviewRemoteFile(
++                item.record.status,
++                item.record.task.filename,
++              ))
 +            item.record,
 +    ];
-+    return ListView.separated(
-+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
-+      // Build preview tiles only around the visible viewport.
-+      cacheExtent: 0,
-+      itemCount: groups.length,
-+      separatorBuilder: (_, __) => const SizedBox(height: 8),
-+      itemBuilder: (context, index) {
-+        final item = groups[index].items.single;
-+        final id = item.record.task.taskId;
-+        return _DownloadTile(
-+          key: ValueKey(id),
-+          record: item.record,
-+          orderedRecords: orderedPlayable,
-+          onChanged: _refresh,
-+          progress: _progressByTaskId[id],
-+          moveProgress: _moveProgressByTaskId[id],
-+          moveFailed: _moveFailed.contains(id),
-+          rawBytes: _bytesByTaskId[id]?.$1,
-+          rawTotal: _bytesByTaskId[id]?.$2,
-+          isTorboxNonResumable: item.meta.isTorboxNonResumable,
-+        );
-+      },
++    return AnimatedBuilder(
++      animation: _tabController,
++      builder: (_, child) =>
++          TickerMode(enabled: _tabController.index == tabIndex, child: child!),
++      child: ListView.separated(
++        padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
++        // Build preview tiles only around the visible viewport.
++        cacheExtent: 0,
++        itemCount: groups.length,
++        separatorBuilder: (_, __) => const SizedBox(height: 8),
++        itemBuilder: (context, index) {
++          final item = groups[index].items.single;
++          final id = item.record.task.taskId;
++          return _DownloadTile(
++            key: ValueKey(item.details?.recordId ?? id),
++            record: item.record,
++            details: item.details,
++            orderedRecords: orderedPlayable,
++            onChanged: _refresh,
++            progress: _progressByTaskId[id],
++            moveProgress: _moveProgressByTaskId[id],
++            moveFailed: _moveFailed.contains(id),
++            rawBytes: _bytesByTaskId[id]?.$1,
++            rawTotal: _bytesByTaskId[id]?.$2,
++            isTorboxNonResumable: item.meta.isTorboxNonResumable,
++          );
++        },
++      ),
 +    );
 +  }
 +
@@ -6559,7 +6799,7 @@ index 8ae3548..77a3186 100644
      return Column(
        children: [
          Padding(
-@@ -264,6 +388,13 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -264,6 +404,13 @@ class _DownloadsScreenState extends State<DownloadsScreen>
              children: [
                const Text('Finished', style: TextStyle(fontWeight: FontWeight.w600)),
                const Spacer(),
@@ -6573,16 +6813,16 @@ index 8ae3548..77a3186 100644
                TextButton.icon(
                  onPressed: _busyGroupIds.isEmpty
                      ? () => _handleClearFinished(groups)
-@@ -276,7 +407,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -276,7 +423,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
          ),
          const SizedBox(height: 8),
          Expanded(
 -          child: _TorrentGroupList(
-+          child: Platform.isIOS ? _buildFlatDownloadList(groups) : _TorrentGroupList(
++          child: Platform.isIOS ? _buildFlatDownloadList(groups, tabIndex: 1) : _TorrentGroupList(
              groups: groups,
              busyGroupIds: _busyGroupIds,
              isFinishedTab: true,
-@@ -430,7 +561,9 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -430,7 +577,9 @@ class _DownloadsScreenState extends State<DownloadsScreen>
          }
        } else {
          final docs = await AppStorage.documents();
@@ -6593,7 +6833,7 @@ index 8ae3548..77a3186 100644
        }
  
        try {
-@@ -632,6 +765,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -632,6 +781,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
        rawBytes: _bytesByTaskId,
        moveProgressByTaskId: _moveProgressByTaskId,
        moveFailed: _moveFailed,
@@ -6601,7 +6841,7 @@ index 8ae3548..77a3186 100644
      );
      final inProgressGroups = groups.where((g) => !g.isFinished).toList();
      final finishedGroups = groups.where((g) => g.isFinished).toList();
-@@ -640,6 +774,20 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -640,6 +790,20 @@ class _DownloadsScreenState extends State<DownloadsScreen>
        children: [
          Column(
            children: [
@@ -6622,16 +6862,16 @@ index 8ae3548..77a3186 100644
              Container(
                margin: const EdgeInsets.all(8),
                decoration: BoxDecoration(
-@@ -716,7 +864,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
+@@ -716,7 +880,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                : TabBarView(
                    controller: _tabController,
                    children: [
 -                    _TorrentGroupList(
-+                    Platform.isIOS ? _buildFlatDownloadList(inProgressGroups) : _TorrentGroupList(
++                    Platform.isIOS ? _buildFlatDownloadList(inProgressGroups, tabIndex: 0) : _TorrentGroupList(
                        groups: inProgressGroups,
                        busyGroupIds: _busyGroupIds,
                        isFinishedTab: false,
-@@ -1532,6 +1680,7 @@ List<TorrentDownloadGroup> buildTorrentGroups({
+@@ -1532,6 +1696,7 @@ List<TorrentDownloadGroup> buildTorrentGroups({
    required Map<String, (int bytes, int? total)> rawBytes,
    required Map<String, double> moveProgressByTaskId,
    required Set<String> moveFailed,
@@ -6639,7 +6879,7 @@ index 8ae3548..77a3186 100644
  }) {
    if (records.isEmpty) return const [];
  
-@@ -1549,9 +1698,11 @@ List<TorrentDownloadGroup> buildTorrentGroups({
+@@ -1549,9 +1714,11 @@ List<TorrentDownloadGroup> buildTorrentGroups({
    for (final record in records) {
      final details = detailsByTaskId[record.task.taskId];
      final meta = parseTorrentMeta(details?.meta);
@@ -6653,7 +6893,7 @@ index 8ae3548..77a3186 100644
        final created = details?.createdAt != null && details!.createdAt! > 0
            ? DateTime.fromMillisecondsSinceEpoch(details.createdAt!)
            : record.task.creationTime;
-@@ -1740,6 +1891,7 @@ class _TorrentGroupListState extends State<_TorrentGroupList> {
+@@ -1740,6 +1907,7 @@ class _TorrentGroupListState extends State<_TorrentGroupList> {
                  onResumeAll: resume,
                  onCancelAll: cancel,
                  showTorboxPauseInfo: showTorboxInfo,
@@ -6661,7 +6901,7 @@ index 8ae3548..77a3186 100644
                ),
              ),
            ),
-@@ -1876,6 +2028,7 @@ class _TorrentGroupCard extends StatelessWidget {
+@@ -1876,6 +2044,7 @@ class _TorrentGroupCard extends StatelessWidget {
    final VoidCallback? onResumeAll;
    final VoidCallback? onCancelAll;
    final bool showTorboxPauseInfo;
@@ -6669,7 +6909,7 @@ index 8ae3548..77a3186 100644
  
    const _TorrentGroupCard({
      required this.group,
-@@ -1885,6 +2038,7 @@ class _TorrentGroupCard extends StatelessWidget {
+@@ -1885,6 +2054,7 @@ class _TorrentGroupCard extends StatelessWidget {
      this.onResumeAll,
      this.onCancelAll,
      this.showTorboxPauseInfo = false,
@@ -6677,7 +6917,7 @@ index 8ae3548..77a3186 100644
    });
  
    @override
-@@ -1969,6 +2123,13 @@ class _TorrentGroupCard extends StatelessWidget {
+@@ -1969,6 +2139,13 @@ class _TorrentGroupCard extends StatelessWidget {
      }
  
      final actions = <Widget>[];
@@ -6691,7 +6931,15 @@ index 8ae3548..77a3186 100644
      if (onPauseAll != null) {
        actions.add(
          TextButton.icon(
-@@ -2207,8 +2368,10 @@ class _DownloadTile extends StatelessWidget {
+@@ -2200,6 +2377,7 @@ Color _groupStateColor(ThemeData theme, TorrentGroupState state) {
+ 
+ class _DownloadTile extends StatelessWidget {
+   final TaskRecord record;
++  final DownloadRecordDetails? details;
+   final TaskProgressUpdate? progress;
+   final double? moveProgress; // 0..1 when moving to SAF
+   final bool moveFailed;
+@@ -2207,9 +2385,12 @@ class _DownloadTile extends StatelessWidget {
    final int? rawBytes;
    final int? rawTotal;
    final bool isTorboxNonResumable;
@@ -6700,9 +6948,11 @@ index 8ae3548..77a3186 100644
    const _DownloadTile({
 +    super.key,
      required this.record,
++    this.details,
      required this.onChanged,
      required this.progress,
-@@ -2217,8 +2380,38 @@ class _DownloadTile extends StatelessWidget {
+     required this.moveProgress,
+@@ -2217,8 +2398,38 @@ class _DownloadTile extends StatelessWidget {
      this.rawBytes,
      this.rawTotal,
      this.isTorboxNonResumable = false,
@@ -6741,7 +6991,7 @@ index 8ae3548..77a3186 100644
    String _statusText(TaskStatus status) {
      switch (status) {
        case TaskStatus.enqueued:
-@@ -2246,6 +2439,12 @@ class _DownloadTile extends StatelessWidget {
+@@ -2246,6 +2457,12 @@ class _DownloadTile extends StatelessWidget {
      // Prefer live progress if available
      final double rawProgress = progress?.progress ?? record.progress;
      final name = record.task.filename;
@@ -6754,7 +7004,7 @@ index 8ae3548..77a3186 100644
  
      final int? totalBytes = rawTotal ?? (() {
        if (progress?.hasExpectedFileSize == true) {
-@@ -2277,7 +2476,10 @@ class _DownloadTile extends StatelessWidget {
+@@ -2277,7 +2494,10 @@ class _DownloadTile extends StatelessWidget {
      final String? etaStr =
          progress?.hasTimeRemaining == true ? progress!.timeRemainingAsString : null;
  
@@ -6766,7 +7016,7 @@ index 8ae3548..77a3186 100644
        children: [
          Card(
        child: Padding(
-@@ -2285,8 +2487,19 @@ class _DownloadTile extends StatelessWidget {
+@@ -2285,8 +2505,27 @@ class _DownloadTile extends StatelessWidget {
          child: Column(
            crossAxisAlignment: CrossAxisAlignment.start,
            children: [
@@ -6778,7 +7028,15 @@ index 8ae3548..77a3186 100644
 +                padding: const EdgeInsets.only(right: 24),
 +                child: Row(
                children: [
-+                if (canOpen && isDownloadedVideo(name))
++                if (debrifyLite && isDownloadedVideo(name) && (canOpen || canStream))
++                  QueuePreviewThumbnail(
++                    key: ValueKey('preview-${details?.recordId ?? record.task.taskId}'),
++                    taskId: record.task.taskId,
++                    recordId: details?.recordId ?? record.task.taskId,
++                    filename: name,
++                    metadata: details?.meta,
++                  )
++                else if (canOpen && isDownloadedVideo(name))
 +                  RotatingDownloadPreview(
 +                    key: ValueKey('frames-${record.task.taskId}-$name'),
 +                    loadFrames: () => loadDownloadedFrames(record),
@@ -6787,7 +7045,7 @@ index 8ae3548..77a3186 100644
                  Container(
                    padding: const EdgeInsets.all(10),
                    decoration: BoxDecoration(
-@@ -2326,7 +2539,12 @@ class _DownloadTile extends StatelessWidget {
+@@ -2326,7 +2565,12 @@ class _DownloadTile extends StatelessWidget {
                      ],
                    ),
                  ),
@@ -6800,7 +7058,7 @@ index 8ae3548..77a3186 100644
              ),
              const SizedBox(height: 12),
              LinearProgressIndicator(
-@@ -2381,7 +2599,30 @@ class _DownloadTile extends StatelessWidget {
+@@ -2381,7 +2625,30 @@ class _DownloadTile extends StatelessWidget {
                  ],
                ),
              ],
@@ -6832,7 +7090,7 @@ index 8ae3548..77a3186 100644
                Align(
                  alignment: Alignment.centerRight,
                  child: TextButton.icon(
-@@ -2428,8 +2669,8 @@ class _DownloadTile extends StatelessWidget {
+@@ -2428,8 +2695,8 @@ class _DownloadTile extends StatelessWidget {
                    ),
                  if ((record.status == TaskStatus.enqueued ||
                      record.status == TaskStatus.running ||
@@ -6843,7 +7101,7 @@ index 8ae3548..77a3186 100644
                    TextButton.icon(
                      onPressed: () async {
                        await DownloadService.instance.cancel(record.task);
-@@ -2468,7 +2709,7 @@ class _DownloadTile extends StatelessWidget {
+@@ -2468,7 +2735,7 @@ class _DownloadTile extends StatelessWidget {
              ),
            ),
        ],
@@ -6852,10 +7110,11 @@ index 8ae3548..77a3186 100644
    }
  }
  
-@@ -2766,6 +3007,15 @@ class _TorrentDownloadDetailScreenState extends State<TorrentDownloadDetailScree
+@@ -2766,6 +3033,16 @@ class _TorrentDownloadDetailScreenState extends State<TorrentDownloadDetailScree
            return PressableScale(
              child: _DownloadTile(
                record: item.record,
++              details: item.details,
 +              orderedRecords: [
 +                for (final row in items)
 +                  if ((canAccessDownloadedFile(row.record.status,
@@ -11187,7 +11446,7 @@ index 5d25679..a7076a5 100644
    }
  
 diff --git a/lib/services/download_service.dart b/lib/services/download_service.dart
-index 2364c33..0207c6f 100644
+index 2364c33..169265b 100644
 --- a/lib/services/download_service.dart
 +++ b/lib/services/download_service.dart
 @@ -12,6 +12,7 @@ import 'package:background_downloader/background_downloader.dart';
@@ -11527,7 +11786,7 @@ index 2364c33..0207c6f 100644
    Future<void> deleteRecord(TaskRecord record) async {
      if (Platform.isAndroid) {
        AndroidDownloadHistory.instance.removeById(record.taskId);
-@@ -3195,6 +3461,90 @@ class DownloadService {
+@@ -3195,6 +3461,97 @@ class DownloadService {
      }
    }
  
@@ -11584,13 +11843,20 @@ index 2364c33..0207c6f 100644
 +    if (meta is Map && meta['torboxZip'] == true) {
 +      throw StateError('Archive downloads cannot be streamed as individual files.');
 +    }
-+    final needsProviderLink = meta is Map && (
-+        meta['torboxDownload'] == true || meta['torboxWebDownload'] == true ||
-+        meta['pikpakDownload'] == true ||
-+        (meta['restrictedLink'] ?? '').toString().isNotEmpty);
++    // Preview-created downloads retain native IDs separately from the
++    // downloader's existing metadata, so thumbnail refresh never changes
++    // how the download itself is started, resumed or grouped.
++    final previewSource = meta is Map && meta['previewSource'] is Map
++        ? meta['previewSource'] as Map
++        : meta;
++    final needsProviderLink = previewSource is Map && (
++        previewSource['torboxDownload'] == true ||
++        previewSource['torboxWebDownload'] == true ||
++        previewSource['pikpakDownload'] == true ||
++        (previewSource['restrictedLink'] ?? '').toString().isNotEmpty);
 +    String url = (data?['url'] as String?) ?? task.url;
 +    if (needsProviderLink) {
-+      final fresh = await _refreshUrlFromMeta(metaStr);
++      final fresh = await _refreshUrlFromMeta(jsonEncode(previewSource));
 +      if (fresh == null) {
 +        throw StateError('Could not obtain a streaming link. Check the provider and try again.');
 +      }
@@ -11618,7 +11884,7 @@ index 2364c33..0207c6f 100644
    // Short-lived cache for the SAF grant check: bulk-adding a torrent's files
    // must not run one cross-process DocumentsProvider query per file.
    String? _validatedTreeUri;
-@@ -3517,7 +3867,8 @@ class DownloadService {
+@@ -3517,7 +3874,8 @@ class DownloadService {
          .where((record) => _ownsPluginTask(record.task))
          .toList(growable: false);
      final present = <String>[];
@@ -11628,7 +11894,7 @@ index 2364c33..0207c6f 100644
        final task = pluginRecord.task;
        final owner = _pluginOwner(task) ?? 'legacy-admin-v1';
        present.add(task.taskId);
-@@ -4047,6 +4398,23 @@ class DownloadService {
+@@ -4047,6 +4405,23 @@ class DownloadService {
                p.destPath!.isNotEmpty &&
                File(p.destPath!).existsSync()) {
              finalPath = p.destPath!;
@@ -12091,10 +12357,10 @@ index 0000000..bb080b7
 +    : '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
 diff --git a/lib/services/lite_preview_cache.dart b/lib/services/lite_preview_cache.dart
 new file mode 100644
-index 0000000..f197548
+index 0000000..f3e5419
 --- /dev/null
 +++ b/lib/services/lite_preview_cache.dart
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,301 @@
 +import 'dart:convert';
 +import 'dart:io';
 +import 'dart:typed_data';
@@ -12107,6 +12373,7 @@ index 0000000..f197548
 +import '../utils/app_storage.dart';
 +import 'profiles/profile_runtime.dart';
 +import 'profiles/profile_scope.dart';
++import 'preview_playback_settings.dart';
 +
 +String previewCacheKey(PlaylistEntry entry, int clipMs, {String? alias}) {
 +  final hash = entry.torrentHash?.trim().toLowerCase();
@@ -12131,6 +12398,44 @@ index 0000000..f197548
 +          entry.restrictedLink,
 +        ];
 +  return sha256.convert(utf8.encode(jsonEncode([identity, clipMs]))).toString();
++}
++
++/// Carry only hashed cache keys and provider-native IDs into the download
++/// record. This keeps matching keyword/library previews reusable after URL
++/// refreshes and after the remote job becomes a local file.
++String previewDownloadMetadata(PlaylistEntry entry) => jsonEncode({
++  'previewCacheKeys': {
++    for (final ms in PreviewPlaybackSettings.clipOptions)
++      '$ms': previewCacheKey(entry, ms),
++  },
++  if (entry.provider == 'torbox' &&
++      entry.torboxTorrentId != null &&
++      entry.torboxFileId != null)
++    'previewSource': {
++      'torboxDownload': true,
++      'torboxTorrentId': entry.torboxTorrentId,
++      'torboxFileId': entry.torboxFileId,
++    },
++});
++
++/// Older records have no original preview identity. Use the durable record
++/// ID, not an expiring URL, and retain it when the download finishes.
++String downloadPreviewCacheKey(
++  PlaylistEntry entry,
++  int clipMs, {
++  required String recordId,
++  String? metadata,
++}) {
++  try {
++    final decoded = jsonDecode(metadata ?? '');
++    if (decoded is Map && decoded['previewCacheKeys'] is Map) {
++      final key = decoded['previewCacheKeys']['$clipMs'];
++      if (key is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) return key;
++    }
++  } catch (_) {
++    // Legacy or damaged metadata still gets a stable private cache.
++  }
++  return previewCacheKey(entry, clipMs, alias: 'download-record:$recordId');
 +}
 +
 +/// Keep original slot numbers, even if a damaged sample leaves a gap.
@@ -12414,21 +12719,30 @@ index df0f790..ac485ef 100644
      MdblistDiscoverPage current,
 diff --git a/lib/services/preview_playback_settings.dart b/lib/services/preview_playback_settings.dart
 new file mode 100644
-index 0000000..3feb8af
+index 0000000..e38391e
 --- /dev/null
 +++ b/lib/services/preview_playback_settings.dart
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,82 @@
 +import 'profiles/profile_preferences.dart';
 +
-+/// Profile-owned preferences for the full-size remote preview popups. Local
-+/// Downloads thumbnails deliberately remain an inexpensive still slideshow.
++/// Profile-owned preferences shared by source popups and Lite Downloads
++/// queue thumbnails. Casting retains its separate inexpensive still slideshow.
 +final class PreviewPlaybackSettings {
 +  static const clipKey = 'source_preview_clip_ms_v1';
 +  static const clipWaitKey = 'source_preview_clip_wait_ms_v1';
 +  static const stillWaitKey = 'source_preview_still_wait_ms_v1';
 +
 +  static const clipOptions = <int>[0, 500, 1000, 2000, 3000, 4000, 5000];
-+  static const clipWaitOptions = <int>[0, 250, 500, 1000, 1500, 2000, 3000, 5000];
++  static const clipWaitOptions = <int>[
++    0,
++    250,
++    500,
++    1000,
++    1500,
++    2000,
++    3000,
++    5000,
++  ];
 +  static const stillWaitOptions = <int>[250, 500, 1000, 1500, 2000, 3000, 5000];
 +
 +  final int clipMs;
@@ -12443,7 +12757,8 @@ index 0000000..3feb8af
 +
 +  bool get motion => clipMs > 0;
 +  Duration get clipDuration => Duration(milliseconds: clipMs);
-+  Duration get waitBetween => Duration(milliseconds: motion ? clipWaitMs : stillWaitMs);
++  Duration get waitBetween =>
++      Duration(milliseconds: motion ? clipWaitMs : stillWaitMs);
 +
 +  static int _choice(int? value, List<int> options, int fallback) =>
 +      options.contains(value) ? value! : fallback;
@@ -12454,7 +12769,11 @@ index 0000000..3feb8af
 +      return PreviewPlaybackSettings(
 +        clipMs: _choice(prefs.getInt(clipKey), clipOptions, 1000),
 +        clipWaitMs: _choice(prefs.getInt(clipWaitKey), clipWaitOptions, 0),
-+        stillWaitMs: _choice(prefs.getInt(stillWaitKey), stillWaitOptions, 1000),
++        stillWaitMs: _choice(
++          prefs.getInt(stillWaitKey),
++          stillWaitOptions,
++          1000,
++        ),
 +      );
 +    } catch (_) {
 +      return const PreviewPlaybackSettings();
@@ -12463,7 +12782,8 @@ index 0000000..3feb8af
 +
 +  PreviewPlaybackSettings withClip(int ms) => PreviewPlaybackSettings(
 +    clipMs: _choice(ms, clipOptions, 1000),
-+    clipWaitMs: clipWaitMs, stillWaitMs: stillWaitMs,
++    clipWaitMs: clipWaitMs,
++    stillWaitMs: stillWaitMs,
 +  );
 +
 +  PreviewPlaybackSettings withWait(int ms) => PreviewPlaybackSettings(
@@ -12479,8 +12799,10 @@ index 0000000..3feb8af
 +
 +  Future<bool> storeWait() async {
 +    final prefs = await ProfilePreferences.instance();
-+    return prefs.setInt(motion ? clipWaitKey : stillWaitKey,
-+        motion ? clipWaitMs : stillWaitMs);
++    return prefs.setInt(
++      motion ? clipWaitKey : stillWaitKey,
++      motion ? clipWaitMs : stillWaitMs,
++    );
 +  }
 +}
 diff --git a/lib/services/profiles/profile_app_lifecycle_participant.dart b/lib/services/profiles/profile_app_lifecycle_participant.dart
@@ -15399,10 +15721,10 @@ index 0000000..3e5e7c4
 +}
 diff --git a/test/features/discover/lite_v39_test.dart b/test/features/discover/lite_v39_test.dart
 new file mode 100644
-index 0000000..78a6c11
+index 0000000..88a8c13
 --- /dev/null
 +++ b/test/features/discover/lite_v39_test.dart
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,310 @@
 +import 'dart:io';
 +import 'dart:typed_data';
 +
@@ -15525,6 +15847,81 @@ index 0000000..78a6c11
 +        expect(await LitePreviewCache().read(key), isEmpty);
 +      },
 +    );
++    test('a newly queued download reuses the exact source cache', () async {
++      final metadata = previewDownloadMetadata(entry);
++      final key = previewCacheKey(entry, 1000);
++      final queued = PlaylistEntry(url: '', title: entry.title);
++      final local = PlaylistEntry(url: 'file:///movie.mp4', title: entry.title);
++      expect(
++        downloadPreviewCacheKey(
++          queued,
++          1000,
++          recordId: 'record',
++          metadata: metadata,
++        ),
++        key,
++      );
++      expect(
++        downloadPreviewCacheKey(
++          local,
++          1000,
++          recordId: 'record',
++          metadata: metadata,
++        ),
++        key,
++      );
++      await LitePreviewCache().writeClip(key, 0, [frame]);
++      final shared = await LitePreviewCache().readIndexed(
++        downloadPreviewCacheKey(
++          local,
++          1000,
++          recordId: 'record',
++          metadata: metadata,
++        ),
++      );
++      expect(shared.keys.toList(), [0]);
++      expect(nextOrderedPreviewSlot(0, shared.keys), isNull);
++      expect(
++        downloadPreviewCacheKey(
++          local,
++          500,
++          recordId: 'record',
++          metadata: metadata,
++        ),
++        previewCacheKey(entry, 500),
++      );
++    });
++
++    test('older download keys survive link changes and completion', () {
++      final first = PlaylistEntry(
++        url: 'https://example.com/file?expired=1',
++        title: 'Movie.mp4',
++      );
++      final second = PlaylistEntry(
++        url: 'file:///movie.mp4',
++        title: 'Movie.mp4',
++      );
++      final key = downloadPreviewCacheKey(first, 1000, recordId: 'same');
++      expect(downloadPreviewCacheKey(second, 1000, recordId: 'same'), key);
++      expect(
++        downloadPreviewCacheKey(second, 1000, recordId: 'different'),
++        isNot(key),
++      );
++      expect(
++        downloadPreviewCacheKey(second, 500, recordId: 'same'),
++        isNot(key),
++      );
++      expect(
++        downloadPreviewCacheKey(
++          second,
++          1000,
++          recordId: 'same',
++          metadata: '{"previewCacheKeys":{"1000":"invalid"}}',
++        ),
++        key,
++      );
++    });
++
 +    test('incomplete previews resume only missing numbered slots', () async {
 +      final key = previewCacheKey(entry, 1000);
 +      final old = LitePreviewCache();
@@ -16345,6 +16742,64 @@ index b79ce96..3ddc00f 100644
    test('bulk selection uses visible eligible rows and exact hash identity', () {
      final a = keywordTorrent('a', hash: 'HASH', source: 'one');
      final b = keywordTorrent('b', hash: 'hash', source: 'two');
+diff --git a/test/features/sources/application/inline_preview_queue_test.dart b/test/features/sources/application/inline_preview_queue_test.dart
+new file mode 100644
+index 0000000..22ef180
+--- /dev/null
++++ b/test/features/sources/application/inline_preview_queue_test.dart
+@@ -0,0 +1,52 @@
++import 'dart:async';
++
++import 'package:debrify/features/sources/application/inline_preview_queue.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test(
++    'one decoder at a time, retired tiles never collect, failure releases',
++    () async {
++      final queue = InlinePreviewQueue();
++      final started = Completer<void>();
++      final release = Completer<void>();
++      final events = <String>[];
++      var active = true;
++      final first = queue.run(
++        isActive: () => true,
++        collect: () async {
++          events.add('start 1');
++          started.complete();
++          await release.future;
++          events.add('finish 1');
++        },
++      );
++      final second = queue.run(
++        isActive: () => active,
++        collect: () async {
++          events.add('retired');
++        },
++      );
++      final third = queue.run(
++        isActive: () => true,
++        collect: () async {
++          events.add('start 3');
++          throw StateError('decoder failed');
++        },
++      );
++      final expected = expectLater(third, throwsStateError);
++      final fourth = queue.run(
++        isActive: () => true,
++        collect: () async {
++          events.add('start 4');
++        },
++      );
++      await started.future;
++      expect(events, ['start 1']);
++      active = false;
++      release.complete();
++      await Future.wait([first, second, expected, fourth]);
++      expect(events, ['start 1', 'finish 1', 'start 3', 'start 4']);
++    },
++  );
++}
 diff --git a/test/features/sources/data/provider_source_actions_test.dart b/test/features/sources/data/provider_source_actions_test.dart
 index a79c493..ddb16cc 100644
 --- a/test/features/sources/data/provider_source_actions_test.dart
