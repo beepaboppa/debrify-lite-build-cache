@@ -95,7 +95,7 @@ jobs:
       - name: Lite limit, dropdown and cached-library regression tests
         working-directory: upstream
         run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_controls_test.dart test/features/torbox_downloads/lite_torbox_cached_library_test.dart
-      - name: Lite preview-cache, saved-scan names and release-date tests
+      - name: Lite resumable preview-cache, saved-scan names and release-date tests
         working-directory: upstream
         run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_v39_test.dart
       - name: Run current-file download regression tests
@@ -280,13 +280,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
           cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
           cd "$RUNNER_TEMP/debrify-package"
-          zip -qry Debrify-Lite-v39.ipa Payload
-          unzip -tq Debrify-Lite-v39.ipa
+          zip -qry Debrify-Lite-v40.ipa Payload
+          unzip -tq Debrify-Lite-v40.ipa
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Debrify-Lite-v39
-          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v39.ipa
+          name: Debrify-Lite-v40
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v40.ipa
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
