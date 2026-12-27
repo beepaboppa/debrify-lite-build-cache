@@ -3276,12 +3276,53 @@ index d2b1495..b1327bb 100644
  class PremiumizeSourceNotCached implements Exception {
    const PremiumizeSourceNotCached();
  }
+diff --git a/lib/features/sources/data/torbox_preview_entries.dart b/lib/features/sources/data/torbox_preview_entries.dart
+new file mode 100644
+index 0000000..725e88d
+--- /dev/null
++++ b/lib/features/sources/data/torbox_preview_entries.dart
+@@ -0,0 +1,35 @@
++import '../../../models/playlist_entry.dart';
++import '../../../models/torbox_torrent.dart';
++import '../../../utils/file_utils.dart';
++
++/// Both keyword and library previews resolve the same provider-native file IDs.
++List<PlaylistEntry> torboxLibraryPreviewEntries(
++  TorboxTorrent torrent, {
++  String? torrentHash,
++}) => [
++  for (final f in torrent.files)
++    PlaylistEntry(
++      url: '',
++      title: FileUtils.getFileName(f.name),
++      relativePath: f.name,
++      provider: 'torbox',
++      torboxTorrentId: torrent.id,
++      torboxFileId: f.id,
++      sizeBytes: f.size,
++      torrentHash: torrentHash ?? torrent.hash,
++    ),
++];
++
++/// Same initial video as the existing file-preview popup, preserving the
++/// provider's file order. Never pick a subtitle, archive or audio-only file.
++PlaylistEntry? firstTorboxLibraryVideo(TorboxTorrent torrent) {
++  if (!torrent.isCachedOrCompleted) return null;
++  for (final entry in torboxLibraryPreviewEntries(torrent)) {
++    if (FileUtils.isVideoFile(entry.title) ||
++        (entry.relativePath != null &&
++            FileUtils.isVideoFile(entry.relativePath!))) {
++      return entry;
++    }
++  }
++  return null;
++}
 diff --git a/lib/features/sources/presentation/debrid_frame_preview.dart b/lib/features/sources/presentation/debrid_frame_preview.dart
 new file mode 100644
-index 0000000..cdb8fdf
+index 0000000..b7ae80c
 --- /dev/null
 +++ b/lib/features/sources/presentation/debrid_frame_preview.dart
-@@ -0,0 +1,1632 @@
+@@ -0,0 +1,1617 @@
 +import 'dart:async';
 +import 'dart:typed_data';
 +import 'package:flutter/material.dart';
@@ -3309,7 +3350,10 @@ index 0000000..cdb8fdf
 +import '../data/provider_source_actions.dart';
 +import '../data/source_acquisition.dart';
 +import '../data/source_magnet.dart';
++import '../data/torbox_preview_entries.dart';
 +import 'source_download_picker.dart';
++
++export '../data/torbox_preview_entries.dart' show torboxLibraryPreviewEntries;
 +
 +/// Resolve a cached torrent only. Explicit Cache is the only uncached add path.
 +Future<List<PlaylistEntry>> cachedPreviewEntries(
@@ -4571,24 +4615,6 @@ index 0000000..cdb8fdf
 +    ),
 +  );
 +}
-+
-+/// Both keyword and library previews resolve the same provider-native file IDs.
-+List<PlaylistEntry> torboxLibraryPreviewEntries(
-+  TorboxTorrent torrent, {
-+  String? torrentHash,
-+}) => [
-+  for (final f in torrent.files)
-+    PlaylistEntry(
-+      url: '',
-+      title: FileUtils.getFileName(f.name),
-+      relativePath: f.name,
-+      provider: 'torbox',
-+      torboxTorrentId: torrent.id,
-+      torboxFileId: f.id,
-+      sizeBytes: f.size,
-+      torrentHash: torrentHash ?? torrent.hash,
-+    ),
-+];
 +
 +Future<void> showTorboxLibraryFramePreview(
 +  BuildContext context,
@@ -5893,6 +5919,227 @@ index 9a114d6..9f8dce7 100644
          );
          final List<TorboxTorrent> batch = (result['torrents'] as List)
              .cast<TorboxTorrent>();
+diff --git a/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart b/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart
+new file mode 100644
+index 0000000..e1a1415
+--- /dev/null
++++ b/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart
+@@ -0,0 +1,215 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++
++import '../../../models/playlist_entry.dart';
++import '../../../models/torbox_torrent.dart';
++import '../../../services/profiles/profile_session_memory.dart';
++import '../../../services/storage/torbox_storage.dart';
++import '../../../services/torbox_service.dart';
++import '../../sources/application/inline_preview_queue.dart';
++import '../../sources/data/torbox_preview_entries.dart';
++import '../../sources/presentation/debrid_frame_preview.dart';
++
++/// Inline preview for a cached TorBox torrent. Mounted only while its library
++/// tab and route are visible; the shared decoder serves its persistent cache
++/// before requesting a signed link.
++class TorboxLibraryPreviewThumbnail extends StatefulWidget {
++  const TorboxLibraryPreviewThumbnail({
++    super.key,
++    required this.torrent,
++    required this.apiKey,
++    required this.canContinue,
++  });
++
++  final TorboxTorrent torrent;
++  final String apiKey;
++  final bool Function() canContinue;
++
++  @override
++  State<TorboxLibraryPreviewThumbnail> createState() =>
++      _TorboxLibraryPreviewThumbnailState();
++}
++
++class _TorboxLibraryPreviewThumbnailState
++    extends State<TorboxLibraryPreviewThumbnail>
++    with WidgetsBindingObserver {
++  bool _foreground = true;
++
++  @override
++  void initState() {
++    super.initState();
++    final lifecycle = WidgetsBinding.instance.lifecycleState;
++    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
++    WidgetsBinding.instance.addObserver(this);
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (mounted) {
++      setState(() => _foreground = state == AppLifecycleState.resumed);
++    }
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final visible =
++        _foreground &&
++        TickerMode.of(context) &&
++        (ModalRoute.of(context)?.isCurrent ?? true) &&
++        widget.canContinue() &&
++        widget.torrent.isCachedOrCompleted;
++    return SizedBox(
++      width: 104,
++      height: 60,
++      child: visible
++          ? _TorboxPreviewContent(
++              key: ValueKey((widget.torrent.id, widget.torrent.hash)),
++              torrent: widget.torrent,
++              apiKey: widget.apiKey,
++              canContinue: widget.canContinue,
++            )
++          : const Icon(Icons.cloud_done_outlined),
++    );
++  }
++}
++
++class _TorboxPreviewContent extends StatefulWidget {
++  const _TorboxPreviewContent({
++    super.key,
++    required this.torrent,
++    required this.apiKey,
++    required this.canContinue,
++  });
++
++  final TorboxTorrent torrent;
++  final String apiKey;
++  final bool Function() canContinue;
++
++  @override
++  State<_TorboxPreviewContent> createState() => _TorboxPreviewContentState();
++}
++
++class _TorboxPreviewContentState extends State<_TorboxPreviewContent> {
++  // A list response normally includes file metadata. If it does not, only one
++  // visible tile at a time may request missing file details.
++  static final _metadataQueue = InlinePreviewQueue();
++  final _owner = ProfileSessionMemory.captureOwner();
++  PlaylistEntry? _entry;
++  bool _loading = false;
++  bool _failed = false;
++
++  bool get _active =>
++      mounted &&
++      _owner == ProfileSessionMemory.captureOwner() &&
++      widget.canContinue();
++
++  Future<bool> _sameAccount() async =>
++      _active &&
++      await TorboxStorage.getTorboxApiKey(canContinue: () => _active) ==
++          widget.apiKey &&
++      _active;
++
++  @override
++  void initState() {
++    super.initState();
++    _entry = firstTorboxLibraryVideo(widget.torrent);
++    // Non-video torrents with a populated file list need no API request.
++    if (widget.torrent.files.isEmpty) unawaited(_loadDetails());
++  }
++
++  Future<void> _loadDetails() async {
++    if (!_active || _loading) return;
++    setState(() {
++      _loading = true;
++      _failed = false;
++    });
++    try {
++      await _metadataQueue.run(
++        isActive: () => _active,
++        collect: () async {
++          if (!await _sameAccount())
++            throw StateError('TorBox account changed.');
++          final result = await TorboxService.getTorrents(
++            widget.apiKey,
++            torrentId: widget.torrent.id,
++          ).timeout(const Duration(seconds: 35));
++          if (!await _sameAccount()) return;
++          final fresh = result['torrent'] as TorboxTorrent?;
++          if (fresh == null ||
++              fresh.id != widget.torrent.id ||
++              (widget.torrent.hash.isNotEmpty &&
++                  fresh.hash.toLowerCase() !=
++                      widget.torrent.hash.toLowerCase()) ||
++              !fresh.isCachedOrCompleted) {
++            throw StateError('Torrent is no longer available.');
++          }
++          if (_active) {
++            setState(() => _entry = firstTorboxLibraryVideo(fresh));
++          }
++        },
++      );
++    } catch (_) {
++      if (_active) setState(() => _failed = true);
++    } finally {
++      if (_active) setState(() => _loading = false);
++    }
++  }
++
++  Future<PlaylistEntry?> _resolve(PlaylistEntry entry) async {
++    if (!await _sameAccount()) return null;
++    final url = await TorboxService.requestFileDownloadLink(
++      apiKey: widget.apiKey,
++      torrentId: entry.torboxTorrentId!,
++      fileId: entry.torboxFileId!,
++      canContinue: () => _active,
++    );
++    if (!await _sameAccount() || !isHttpPreviewUrl(url)) return null;
++    return PlaylistEntry(url: url, title: entry.title, provider: 'torbox');
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final entry = _entry;
++    if (entry != null) {
++      return DebridFramePreview(
++        key: ValueKey((
++          entry.torboxTorrentId,
++          entry.torboxFileId,
++          entry.relativePath,
++        )),
++        entry: entry,
++        inline: true,
++        resolvePreviewEntry: () => _resolve(entry),
++      );
++    }
++    final scheme = Theme.of(context).colorScheme;
++    return ClipRRect(
++      borderRadius: BorderRadius.circular(10),
++      child: ColoredBox(
++        color: scheme.surfaceContainerHighest,
++        child: Center(
++          child: _loading
++              ? const SizedBox(
++                  width: 20,
++                  height: 20,
++                  child: CircularProgressIndicator(strokeWidth: 2),
++                )
++              : _failed
++              ? IconButton(
++                  tooltip: 'Retry preview',
++                  onPressed: _loadDetails,
++                  icon: const Icon(Icons.refresh),
++                )
++              : Icon(Icons.cloud_done_outlined, color: scheme.onSurfaceVariant),
++        ),
++      ),
++    );
++  }
++}
 diff --git a/lib/features/video_player/presentation/legacy_video_player/vp_display_mode_controller.dart b/lib/features/video_player/presentation/legacy_video_player/vp_display_mode_controller.dart
 index 648c860..c50cd1a 100644
 --- a/lib/features/video_player/presentation/legacy_video_player/vp_display_mode_controller.dart
@@ -9522,10 +9769,10 @@ index 9f3155b..2863903 100644
      _subRows.subtitleAutoSyncFocusNode.dispose();
 diff --git a/lib/screens/torbox/lite_torbox_library_screen.dart b/lib/screens/torbox/lite_torbox_library_screen.dart
 new file mode 100644
-index 0000000..dda38f0
+index 0000000..5c6e4f9
 --- /dev/null
 +++ b/lib/screens/torbox/lite_torbox_library_screen.dart
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,661 @@
 +import 'dart:async';
 +import 'package:flutter/material.dart';
 +import '../../models/torbox_torrent.dart';
@@ -9536,6 +9783,7 @@ index 0000000..dda38f0
 +import '../../features/sources/presentation/debrid_frame_preview.dart';
 +import '../../features/sources/presentation/legacy_playback/provider_action_menu.dart';
 +import '../../features/torbox_downloads/application/lite_torbox_cached_library.dart';
++import '../../features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart';
 +import '../../services/torbox_torrent_control_service.dart';
 +import '../../models/torbox_queued_torrent.dart';
 +import '../../services/profiles/profile_session_memory.dart';
@@ -9929,6 +10177,7 @@ index 0000000..dda38f0
 +            onRefresh: _refresh,
 +            child: ListView.builder(
 +              controller: _cachedScroll,
++              cacheExtent: 0, // Only mounted, visible rows generate previews.
 +              physics: const AlwaysScrollableScrollPhysics(),
 +              padding: const EdgeInsets.all(12),
 +              itemCount: cached.length + 1,
@@ -9961,11 +10210,26 @@ index 0000000..dda38f0
 +                      : const SizedBox(height: 8);
 +                }
 +                final torrent = cached[index];
++                final key = _key!;
 +                return Card(
 +                  key: ValueKey(torrent.id),
 +                  child: ListTile(
-+                    leading: const Icon(Icons.cloud_done_outlined),
-+                    title: Text(torrent.name),
++                    leading: TorboxLibraryPreviewThumbnail(
++                      torrent: torrent,
++                      apiKey: key,
++                      canContinue: () =>
++                          _activeKey(key) &&
++                          !_keyLoading &&
++                          !_opening &&
++                          !_clearing &&
++                          _torrents[torrent.id]?.hash == torrent.hash &&
++                          _torrents[torrent.id]?.isCachedOrCompleted == true,
++                    ),
++                    title: Text(
++                      torrent.name,
++                      maxLines: 2,
++                      overflow: TextOverflow.ellipsis,
++                    ),
 +                    subtitle: Text(
 +                      '${Formatters.formatFileSize(torrent.size)} · Cached',
 +                    ),
@@ -10151,7 +10415,22 @@ index 0000000..dda38f0
 +                ),
 +              ),
 +            )
-+          : TabBarView(children: [_cachedTab(), _queuedTab()]),
++          : Builder(
++              builder: (context) {
++                final tabs = DefaultTabController.of(context);
++                return TabBarView(
++                  children: [
++                    AnimatedBuilder(
++                      animation: tabs,
++                      builder: (_, child) =>
++                          TickerMode(enabled: tabs.index == 0, child: child!),
++                      child: _cachedTab(),
++                    ),
++                    _queuedTab(),
++                  ],
++                );
++              },
++            ),
 +    ),
 +  );
 +}
@@ -13035,7 +13314,7 @@ index 4cecfdd..98682a2 100644
              (transportFailure || error is TimeoutException)) {
            client.reportTransportFailure(requestUri);
 diff --git a/lib/services/torbox_service.dart b/lib/services/torbox_service.dart
-index bb3798c..ac7caa2 100644
+index bb3798c..6e80032 100644
 --- a/lib/services/torbox_service.dart
 +++ b/lib/services/torbox_service.dart
 @@ -4,6 +4,7 @@ import 'dart:math' as math;
@@ -13211,6 +13490,37 @@ index bb3798c..ac7caa2 100644
    static String _safeInputLabel(String input) {
      final lower = input.toLowerCase();
      if (lower.startsWith('http://') || lower.startsWith('https://')) {
+@@ -407,18 +451,18 @@ class TorboxService {
+ 
+     try {
+       debugPrint(
+-        'TorboxService: requestdl torrent=$torrentId file=$fileId url=${uri.toString()}',
++        'TorboxService: requestdl torrent=$torrentId file=$fileId',
+       );
+       final response = await http
+           .get(uri, headers: headers)
+           .timeout(const Duration(seconds: 15));
+       debugPrint(
+-        'TorboxService: requestdl status=${response.statusCode} body=${response.body}',
++        'TorboxService: requestdl status=${response.statusCode}',
+       );
+       if (response.isRedirect || response.statusCode == 302) {
+         final redirectUrl = response.headers['location'];
+         if (redirectUrl != null && redirectUrl.isNotEmpty) {
+-          debugPrint('TorboxService: requestdl returned redirect $redirectUrl');
++          debugPrint('TorboxService: requestdl returned redirect');
+           return redirectUrl;
+         }
+       }
+@@ -455,7 +499,7 @@ class TorboxService {
+ 
+       throw Exception('Torbox API returned an unexpected payload: $payload');
+     } catch (e) {
+-      debugPrint('TorboxService: requestFileDownloadLink failed: $e');
++      debugPrint('TorboxService: requestFileDownloadLink failed: ${e.runtimeType}');
+       rethrow;
+     }
+   }
 @@ -465,13 +509,15 @@ class TorboxService {
      int torrentId, {
      int attempts = 5,
@@ -17178,12 +17488,15 @@ index 54b886e..899cf07 100644
    });
 diff --git a/test/features/torbox_downloads/lite_torbox_cached_library_test.dart b/test/features/torbox_downloads/lite_torbox_cached_library_test.dart
 new file mode 100644
-index 0000000..a9c05a3
+index 0000000..6fe958d
 --- /dev/null
 +++ b/test/features/torbox_downloads/lite_torbox_cached_library_test.dart
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,148 @@
 +import 'package:debrify/features/torbox_downloads/application/lite_torbox_cached_library.dart';
 +import 'package:debrify/features/sources/presentation/debrid_frame_preview.dart';
++import 'package:debrify/features/sources/data/torbox_preview_entries.dart'
++    show firstTorboxLibraryVideo;
++import 'package:debrify/services/lite_preview_cache.dart';
 +import 'package:debrify/models/torbox_torrent.dart';
 +import 'package:flutter_test/flutter_test.dart';
 +
@@ -17277,6 +17590,55 @@ index 0000000..a9c05a3
 +      expect(entries.where(isPreviewVideo).length, 1);
 +    },
 +  );
++  test(
++    'inline preview matches the popup cache identity and original file order',
++    () {
++      final torrent = row(
++        10,
++        'cached',
++        files: [
++          {'id': 1, 'name': 'Season/subtitle.srt', 'size': 20},
++          {'id': 2, 'name': 'Season/episode1.mkv', 'size': 100},
++          {'id': 3, 'name': 'Season/episode2.mkv', 'size': 200},
++        ],
++      );
++      final inline = firstTorboxLibraryVideo(torrent)!;
++      final popup = torboxLibraryPreviewEntries(
++        torrent,
++      ).firstWhere(isPreviewVideo);
++      expect(inline.torboxFileId, 2);
++      expect(inline.url, isEmpty);
++      expect(previewCacheKey(inline, 1000), previewCacheKey(popup, 1000));
++    },
++  );
++
++  test('no automatic stream for processing or non-video torrents', () {
++    expect(
++      firstTorboxLibraryVideo(
++        row(
++          11,
++          'downloading',
++          files: [
++            {'id': 2, 'name': 'Movie.mkv', 'size': 100},
++          ],
++        ),
++      ),
++      isNull,
++    );
++    expect(
++      firstTorboxLibraryVideo(
++        row(
++          12,
++          'cached',
++          files: [
++            {'id': 1, 'name': 'notes.txt', 'size': 10},
++          ],
++        ),
++      ),
++      isNull,
++    );
++    expect(firstTorboxLibraryVideo(row(13, 'cached')), isNull);
++  });
 +}
 diff --git a/test/features/torbox_downloads/lite_torbox_queue_test.dart b/test/features/torbox_downloads/lite_torbox_queue_test.dart
 new file mode 100644

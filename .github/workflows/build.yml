@@ -288,13 +288,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
           cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
           cd "$RUNNER_TEMP/debrify-package"
-          zip -qry Debrify-Lite-v42.ipa Payload
-          unzip -tq Debrify-Lite-v42.ipa
+          zip -qry Debrify-Lite-v43.ipa Payload
+          unzip -tq Debrify-Lite-v43.ipa
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Debrify-Lite-v42
-          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v42.ipa
+          name: Debrify-Lite-v43
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v43.ipa
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
