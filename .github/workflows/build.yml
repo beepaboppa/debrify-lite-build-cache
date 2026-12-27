@@ -1,0 +1,292 @@
+name: Build Debrify Lite
+run-name: Debrify Lite ${{ inputs.build_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard GitHub macOS runner
+        required: true
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
+          - macos-15
+          - xcode-27
+          - macos-latest
+      no_cache:
+        description: Skip cache restore and save
+        default: false
+        type: boolean
+      build_id:
+        description: Unique dispatch attempt identifier
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: debrify-lite-build
+  cancel-in-progress: false
+jobs:
+  ios:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout build files
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact Debrify upstream revision
+        uses: actions/checkout@v4
+        with:
+          repository: varunsalian/debrify
+          ref: a8dfae25fc1d5b45ed700baea7e0164ef99f127d
+          path: upstream
+          persist-credentials: false
+      - name: Verify source and apply TorBox patch
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a8dfae25fc1d5b45ed700baea7e0164ef99f127d
+          git apply --check ../torbox-cache.patch
+          git apply ../torbox-cache.patch
+          git diff --check
+          git diff --stat
+      - name: Setup Flutter
+        id: flutter-setup
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+          cache: ${{ !inputs.no_cache }}
+          pub-cache: ${{ !inputs.no_cache }}
+          pub-cache-key: "debrify-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles('upstream/pubspec.lock') }}"
+      - name: Resolve Flutter dependencies
+        working-directory: upstream
+        run: flutter pub get
+      - name: Check patched Dart syntax
+        working-directory: upstream
+        run: |
+          python3 - <<'PYCODE'
+          import subprocess
+          with open('../torbox-cache.patch', encoding='utf-8') as f:
+              paths = [line.removeprefix('+++ b/').strip() for line in f
+                       if line.startswith('+++ b/') and line.strip().endswith('.dart')]
+          if paths:
+              subprocess.run(['dart', 'format', '--output=none', *paths], check=True)
+          PYCODE
+      - name: Run TorBox regression tests
+        working-directory: upstream
+        run: |
+          flutter test test/features/torbox_downloads/presentation/legacy_torbox/torbox_actions_test.dart test/features/torbox_downloads/presentation/legacy_torbox/torbox_views_test.dart test/features/sources/data/source_acquisition_test.dart test/features/sources/data/provider_source_actions_test.dart --name '^(?!.*original (torrents|folder|web_downloads|selection) reachable pixel golden$).*'
+      - name: Run download queue regression tests
+        working-directory: upstream
+        run: flutter test test/features/download_queue/download_file_access_test.dart test/features/download_queue/flat_download_groups_test.dart test/features/download_queue/rotating_download_preview_test.dart
+      - name: Run search cache filter regression tests
+        working-directory: upstream
+        run: flutter test test/features/search/application/keyword_cache_controller_test.dart test/features/search/application/keyword_results_controller_test.dart
+      - name: Test user-selected search sorting and Discover shuffle
+        working-directory: upstream
+        run: flutter test test/features/search/application/keyword_results_controller_test.dart test/features/discover/lite_discover_shuffle_test.dart test/features/discover/lite_discover_filters_test.dart test/features/search/application/keyword_filter_test.dart test/features/torbox_downloads/lite_torbox_queue_test.dart
+      - name: Discover persistent scan and cancellation regression tests
+        working-directory: upstream
+        run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_discover_scan_test.dart test/features/discover/lite_discover_filters_test.dart test/features/discover/lite_discover_shuffle_test.dart
+      - name: Lite limit, dropdown and cached-library regression tests
+        working-directory: upstream
+        run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_controls_test.dart test/features/torbox_downloads/lite_torbox_cached_library_test.dart
+      - name: Lite preview-cache, saved-scan names and release-date tests
+        working-directory: upstream
+        run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_v39_test.dart
+      - name: Run current-file download regression tests
+        working-directory: upstream
+        run: flutter test test/features/video_player/current_file_download_test.dart
+      - name: Run all-files navigation regression tests
+        working-directory: upstream
+        run: flutter test test/features/video_player/all_files_navigation_test.dart test/player_auto_next_routing_test.dart
+      - name: Run flat download and episode focus regression tests
+        working-directory: upstream
+        run: flutter test test/features/download_queue/flat_download_paths_test.dart test/features/video_player/playlist_current_file_scroll_test.dart
+      - name: Run Discover poster fit regression tests
+        working-directory: upstream
+        run: flutter test test/features/discover/presentation/discover_content_test.dart
+      - name: Run source picker regression tests
+        working-directory: upstream
+        run: flutter test test/features/sources/presentation/source_download_picker_test.dart
+      - name: Test Cast source, ranges and persistent downloads playlist
+        working-directory: upstream
+        run: flutter test test/features/video_player/google_cast_source_test.dart test/features/download_queue/download_cast_controller_test.dart
+      - name: Run phone orientation regression test
+        working-directory: upstream
+        run: flutter test test/features/video_player/phone_orientation_test.dart
+      - name: Run reference-image comparisons (advisory)
+        continue-on-error: true
+        working-directory: upstream
+        run: flutter test test/features/torbox_downloads/presentation/legacy_torbox/torbox_views_test.dart --name 'original (torrents|folder|web_downloads|selection) reachable pixel golden$'
+      - name: Identify Xcode and native cache keys
+        id: native-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          toolchain=$( { xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; sw_vers -buildVersion; uname -m; } | shasum -a 256 | cut -c1-16 )
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - name: Restore CocoaPods dependency cache
+        if: ${{ !inputs.no_cache }}
+        uses: actions/cache/restore@v4
+        id: pods-cache
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+          key: debrify-pods-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.native-key.outputs.toolchain }}-${{ hashFiles('upstream/pubspec.lock', 'upstream/ios/Podfile', 'upstream/ios/Podfile.lock') }}
+      - name: Restore Swift package cache
+        if: ${{ !inputs.no_cache }}
+        uses: actions/cache/restore@v4
+        id: spm-cache
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ~/Library/org.swift.swiftpm
+            ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
+          key: debrify-spm-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.native-key.outputs.toolchain }}-${{ hashFiles('upstream/pubspec.lock', 'upstream/ios/**/Package.resolved', 'upstream/ios/**/Package.swift', 'upstream/ios/Runner.xcodeproj/project.pbxproj') }}
+      - name: Restore incremental Xcode build cache (public builds)
+        if: ${{ !inputs.no_cache && !github.event.repository.private }}
+        uses: actions/cache/restore@v4
+        id: xcode-cache
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/*/Build/Intermediates.noindex
+            ~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
+            upstream/build/ios
+            !upstream/build/ios/iphoneos/Runner.app
+            !upstream/build/ios/Release-iphoneos/Runner.app
+          key: debrify-xcode-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.native-key.outputs.toolchain }}-flutter3448-${{ hashFiles('upstream/pubspec.lock', 'upstream/ios/Podfile*', 'upstream/ios/**/Package.resolved', 'upstream/ios/Runner.xcodeproj/project.pbxproj') }}-${{ hashFiles('torbox-cache.patch') }}
+          restore-keys: |
+            debrify-xcode-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.native-key.outputs.toolchain }}-flutter3448-${{ hashFiles('upstream/pubspec.lock', 'upstream/ios/Podfile*', 'upstream/ios/**/Package.resolved', 'upstream/ios/Runner.xcodeproj/project.pbxproj') }}-
+      - name: Report cache status
+        if: ${{ !inputs.no_cache }}
+        run: |
+          echo "Flutter SDK: ${{ steps.flutter-setup.outputs.CACHE-HIT || 'miss' }}"
+          echo "Dart dependencies: ${{ steps.flutter-setup.outputs.PUB-CACHE-HIT || 'miss' }}"
+          echo "CocoaPods exact cache: ${{ steps.pods-cache.outputs.cache-hit || 'miss' }}"
+          echo "Swift packages exact cache: ${{ steps.spm-cache.outputs.cache-hit || 'miss' }}"
+          echo "Xcode exact cache: ${{ steps.xcode-cache.outputs.cache-hit || 'miss/partial/disabled' }}"
+      - name: Ensure fresh app and Dart outputs
+        if: ${{ !inputs.no_cache && !github.event.repository.private }}
+        shell: bash
+        run: |
+          if [ -d upstream/build/ios ]; then
+            find upstream/build/ios -type d \( -name Runner.app -o -name App.framework \) -prune -exec rm -rf {} +
+          fi
+      - name: Build iOS for sideloading
+        working-directory: upstream
+        env:
+          TMDB_READ_ACCESS_TOKEN: ''
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'debrify-build-config.json').write_text(json.dumps({'TMDB_READ_ACCESS_TOKEN': os.environ.get('TMDB_READ_ACCESS_TOKEN', '')}))
+          PYCODE
+          flutter build ios --release --dart-define=DEBRIFY_LITE=true --dart-define=DEBRIFY_LOCAL_VALIDATION=false --no-codesign --dart-define-from-file="$RUNNER_TEMP/debrify-build-config.json"
+      - name: Measure native cache candidates
+        id: cache-size
+        if: ${{ !inputs.no_cache }}
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import glob, os, subprocess
+          from pathlib import Path
+          groups = {
+              'pods': ['~/Library/Caches/CocoaPods'],
+              'spm': ['~/Library/Caches/org.swift.swiftpm', '~/Library/org.swift.swiftpm', '~/Library/Developer/Xcode/DerivedData/*/SourcePackages'],
+              'xcode': ['~/Library/Developer/Xcode/DerivedData/*/Build/Intermediates.noindex', '~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex', 'upstream/build/ios'],
+          }
+          limits = {'pods': 1024, 'spm': 2048, 'xcode': 3072}
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for name, patterns in groups.items():
+                  matches = set()
+                  for pattern in patterns:
+                      matches.update(glob.glob(os.path.expanduser(pattern), recursive=True))
+                  kb = 0
+                  for path in matches:
+                      result = subprocess.run(['du', '-sk', path], capture_output=True, text=True)
+                      if result.returncode == 0:
+                          kb += int(result.stdout.split()[0])
+                  mb = kb / 1024
+                  allowed = bool(matches) and 0 < mb <= limits[name]
+                  print(f'{name}: {mb:.1f} MB (save eligible: {allowed})')
+                  out.write(f'{name}={str(allowed).lower()}\n')
+          PYCODE
+      - name: Save CocoaPods dependencies
+        if: ${{ !inputs.no_cache && steps.pods-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.pods == 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ steps.pods-cache.outputs.cache-primary-key }}
+      - name: Save Swift packages
+        if: ${{ !inputs.no_cache && steps.spm-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.spm == 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ~/Library/org.swift.swiftpm
+            ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+      - name: Save incremental Xcode build cache (public builds)
+        if: ${{ !inputs.no_cache && !github.event.repository.private && steps.xcode-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.xcode == 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/*/Build/Intermediates.noindex
+            ~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
+            upstream/build/ios
+            !upstream/build/ios/iphoneos/Runner.app
+            !upstream/build/ios/Release-iphoneos/Runner.app
+          key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
+      - name: Ad-hoc sign and package IPA
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          APP=build/ios/iphoneos/Runner.app
+          test -d "$APP"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")" = com.varunsalian.debrify.lite
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$APP/Info.plist")" = 'Debrify Lite'
+          for d in "$APP"/Frameworks/*.dylib; do
+            if [ -f "$d" ]; then codesign -f -s - --timestamp=none "$d"; fi
+          done
+          for f in "$APP"/Frameworks/*.framework; do
+            if [ -d "$f" ]; then codesign -f -s - --timestamp=none "$f"; fi
+          done
+          codesign -f -s - --timestamp=none "$APP"
+          check_signature() {
+            if [ -f "$1" ]; then
+              if ! otool -l "$1" | grep LC_CODE_SIGNATURE >/dev/null; then
+                echo "Missing signature slot: $1"; exit 1
+              fi
+            fi
+          }
+          check_signature "$APP/Runner"
+          for d in "$APP"/Frameworks/*.dylib; do check_signature "$d"; done
+          for f in "$APP"/Frameworks/*.framework; do check_signature "$f/$(basename "$f" .framework)"; done
+          mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
+          cd "$RUNNER_TEMP/debrify-package"
+          zip -qry Debrify-Lite-v39.ipa Payload
+          unzip -tq Debrify-Lite-v39.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Debrify-Lite-v39
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v39.ipa
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
