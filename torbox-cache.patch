@@ -2969,32 +2969,133 @@ index 66d5737..e2f2c00 100644
          accentColor: t.danger,
 diff --git a/lib/features/sources/application/inline_preview_queue.dart b/lib/features/sources/application/inline_preview_queue.dart
 new file mode 100644
-index 0000000..4085a8e
+index 0000000..9cb5821
 --- /dev/null
 +++ b/lib/features/sources/application/inline_preview_queue.dart
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,124 @@
 +import 'dart:async';
 +
 +/// Inline thumbnails may all display caches concurrently, but only one may
 +/// collect missing samples at a time. Waiting tiles don't consume a video
-+/// output, and retired tiles never start a queued decode.
++/// output, and retired tiles never start a queued decode. Lower priority
++/// numbers (earlier visible rows) win among waiting jobs; an active collection
++/// is never preempted by a newly visible row.
 +class InlinePreviewQueue {
-+  Future<void> _tail = Future<void>.value();
++  final _pending = <_PreviewJob>[];
++  bool _draining = false;
 +
 +  Future<void> run({
 +    required bool Function() isActive,
 +    required Future<void> Function() collect,
-+  }) async {
-+    final previous = _tail;
-+    final released = Completer<void>();
-+    _tail = released.future;
-+    try {
-+      await previous;
-+      if (isActive()) await collect();
-+    } finally {
-+      released.complete();
++    int priority = 0,
++    int? Function()? visiblePriority,
++  }) {
++    final job = _PreviewJob(isActive, collect, priority, visiblePriority);
++    _pending.add(job);
++    reconsider();
++    return job.done.future;
++  }
++
++  /// Scrolling may change eligibility or ordering while a tile is pending.
++  /// It never pre-empts a job that has already been admitted.
++  void reconsider() {
++    if (!_draining && _pending.isNotEmpty) {
++      _draining = true;
++      scheduleMicrotask(_drain);
 +    }
 +  }
++
++  Future<void> _drain() async {
++    try {
++      while (_pending.isNotEmpty) {
++        _pending.removeWhere((job) {
++          if (job.isActive()) return false;
++          job.done.complete();
++          return true;
++        });
++        var next = -1;
++        int? best;
++        for (var i = 0; i < _pending.length; i++) {
++          final job = _pending[i];
++          // Null means currently outside the viewport. Leave it pending until
++          // visibility changes (or the lazy list disposes the tile).
++          final priority = job.visiblePriority == null
++              ? job.priority
++              : job.visiblePriority!();
++          if (priority != null && (best == null || priority < best)) {
++            next = i;
++            best = priority;
++          }
++        }
++        if (next < 0) return;
++        final job = _pending.removeAt(next);
++        try {
++          if (job.isActive()) await job.collect();
++          job.done.complete();
++        } catch (error, stack) {
++          job.done.completeError(error, stack);
++        }
++      }
++    } finally {
++      _draining = false;
++    }
++  }
++}
++
++/// Shared by visible source tiles and device Downloads.
++final inlinePreviewCollectionQueue = InlinePreviewQueue();
++
++class _PreviewJob {
++  _PreviewJob(this.isActive, this.collect, this.priority, this.visiblePriority);
++  final bool Function() isActive;
++  final Future<void> Function() collect;
++  final int priority;
++  final int? Function()? visiblePriority;
++  final done = Completer<void>();
++}
++
++/// Finish each missing slot in order before attempting the next. A failed
++/// seek/capture gets a bounded retry on the same slot, not a silent jump
++/// forward. Keep existing clips and release the queue on a persistent failure.
++Future<void> completeInlinePreview({
++  required int count,
++  required bool Function() isActive,
++  required bool Function(int slot) isCached,
++  required Future<void> Function(int slot) collect,
++  int attemptsPerSlot = 2,
++}) async {
++  if (attemptsPerSlot < 1) throw ArgumentError.value(attemptsPerSlot);
++  for (var slot = 0; slot < count && isActive(); slot++) {
++    for (
++      var attempt = 0;
++      attempt < attemptsPerSlot && isActive() && !isCached(slot);
++      attempt++
++    ) {
++      try {
++        await collect(slot);
++      } catch (error) {
++        if (!isActive()) return;
++        if (attempt + 1 == attemptsPerSlot && !isCached(slot)) rethrow;
++      }
++    }
++    if (!isActive()) return;
++    if (!isCached(slot)) {
++      throw StateError('Could not save preview sample ${slot + 1}/$count');
++    }
++  }
++}
++
++/// Only the tile that owns the decoder may advertise active loading.
++String inlinePreviewBadge({
++  required int cached,
++  required int total,
++  required bool collecting,
++  required bool waiting,
++}) {
++  if (cached >= total) return '$total/$total';
++  final count = '$cached/$total';
++  if (collecting) return 'Loading $count';
++  return waiting ? 'Waiting $count' : count;
 +}
 diff --git a/lib/features/sources/data/provider_source_actions.dart b/lib/features/sources/data/provider_source_actions.dart
 index ae2bcf6..c7af863 100644
@@ -3319,10 +3420,10 @@ index 0000000..725e88d
 +}
 diff --git a/lib/features/sources/presentation/debrid_frame_preview.dart b/lib/features/sources/presentation/debrid_frame_preview.dart
 new file mode 100644
-index 0000000..b7ae80c
+index 0000000..efa4f03
 --- /dev/null
 +++ b/lib/features/sources/presentation/debrid_frame_preview.dart
-@@ -0,0 +1,1617 @@
+@@ -0,0 +1,1710 @@
 +import 'dart:async';
 +import 'dart:typed_data';
 +import 'package:flutter/material.dart';
@@ -3658,12 +3759,18 @@ index 0000000..b7ae80c
 +    this.onFailure,
 +    this.cacheAlias,
 +    this.inline = false,
++    this.inlinePriority = 0,
++    this.visiblePriority,
++    this.onCollectionChanged,
 +    this.cacheKeyForClip,
 +    this.resolvePreviewEntry,
 +  });
 +  final PlaylistEntry entry;
 +  final String? cacheAlias;
 +  final bool inline;
++  final int inlinePriority;
++  final int? Function()? visiblePriority;
++  final ValueChanged<bool>? onCollectionChanged;
 +  final String Function(int clipMs)? cacheKeyForClip;
 +  final Future<PlaylistEntry?> Function()? resolvePreviewEntry;
 +  final ValueChanged<String>? onFailure;
@@ -3726,6 +3833,9 @@ index 0000000..b7ae80c
 +          onFailure: widget.onFailure,
 +          cacheAlias: widget.cacheAlias,
 +          inline: widget.inline,
++          inlinePriority: widget.inlinePriority,
++          visiblePriority: widget.visiblePriority,
++          onCollectionChanged: widget.onCollectionChanged,
 +          cacheKeyForClip: widget.cacheKeyForClip,
 +          resolvePreviewEntry: widget.resolvePreviewEntry,
 +        );
@@ -3744,6 +3854,9 @@ index 0000000..b7ae80c
 +    this.onFailure,
 +    this.cacheAlias,
 +    this.inline = false,
++    this.inlinePriority = 0,
++    this.visiblePriority,
++    this.onCollectionChanged,
 +    this.cacheKeyForClip,
 +    this.resolvePreviewEntry,
 +  });
@@ -3751,6 +3864,9 @@ index 0000000..b7ae80c
 +  final PreviewPlaybackSettings settings;
 +  final String? cacheAlias;
 +  final bool inline;
++  final int inlinePriority;
++  final int? Function()? visiblePriority;
++  final ValueChanged<bool>? onCollectionChanged;
 +  final String Function(int clipMs)? cacheKeyForClip;
 +  final Future<PlaylistEntry?> Function()? resolvePreviewEntry;
 +  final ValueChanged<String>? onFailure;
@@ -3761,7 +3877,6 @@ index 0000000..b7ae80c
 +class _DebridPreviewDecoderState extends State<_DebridPreviewDecoder> {
 +  final _owner = ProfileSessionMemory.captureOwner();
 +  final _cache = LitePreviewCache();
-+  static final _inlineQueue = InlinePreviewQueue();
 +  late final _cacheKey =
 +      widget.cacheKeyForClip?.call(widget.settings.clipMs) ??
 +      previewCacheKey(
@@ -3835,6 +3950,7 @@ index 0000000..b7ae80c
 +  mkv.VideoController? _controller;
 +  Timer? _timer;
 +  bool _done = false, _running = false;
++  bool _collecting = false;
 +  String _stage = 'Resolving streaming link…';
 +  String? _error;
 +  bool get _active => mounted && _owner == ProfileSessionMemory.captureOwner();
@@ -4032,6 +4148,15 @@ index 0000000..b7ae80c
 +    }
 +  }
 +
++  Future<void> _captureSample(mk.Player player, int slot) async {
++    if (widget.settings.motion) {
++      await _playMotionClip(player, cacheSlot: slot);
++    } else {
++      final frame = await _capture(player);
++      if (_active && frame != null) await _saveClip(slot, [frame]);
++    }
++  }
++
 +  /// Keep cached playback visible while seeking only to missing sample slots.
 +  Future<void> _resumeMissingSamples(mk.Player player, Duration startAt) async {
 +    final motion = widget.settings.motion;
@@ -4039,12 +4164,7 @@ index 0000000..b7ae80c
 +    // starting timestamp; don't wait for the duration lookup first.
 +    if (!_cachedClips.containsKey(0) && _active) {
 +      _status('Caching ${motion ? "clip" : "frame"} 1/$previewFrameCount…');
-+      if (motion) {
-+        await _playMotionClip(player, cacheSlot: 0);
-+      } else {
-+        final first = await _capture(player);
-+        if (_active && first != null) await _saveClip(0, [first]);
-+      }
++      await _captureSample(player, 0);
 +    }
 +    if (!_active || _cacheComplete) return;
 +    var duration = player.state.duration;
@@ -4062,6 +4182,64 @@ index 0000000..b7ae80c
 +    final points = motion
 +        ? motionPreviewTargets(duration, startAt, widget.settings.clipDuration)
 +        : [startAt, ...remainingPreviewTargets(duration, startAt)];
++    if (widget.inline) {
++      var lastPosition = player.state.position;
++      await completeInlinePreview(
++        count: previewFrameCount,
++        isActive: () => _active,
++        isCached: _cachedClips.containsKey,
++        collect: (slot) async {
++          _status(
++            'Caching ${motion ? "clip" : "frame"} ${slot + 1}/$previewFrameCount…',
++          );
++          if (duration > Duration.zero) {
++            if (slot >= points.length) {
++              throw StateError('No distinct timestamp for this sample');
++            }
++            final target = points[slot];
++            await _whileOpen(player.seek(target), const Duration(seconds: 12));
++            if (!_active) return;
++            if (!player.state.playing) {
++              await _whileOpen(player.play(), const Duration(seconds: 10));
++            }
++            await _waitForSeek(
++              player,
++              target,
++              tolerance: const Duration(seconds: 2),
++            );
++          } else {
++            // Unknown-duration streams can only advance sequentially. Never
++            // relabel a previous clip after a timed-out or incomplete seek.
++            final interval = motion
++                ? widget.settings.clipDuration
++                : const Duration(milliseconds: 750);
++            final minimum = startAt + interval * slot;
++            final target = minimum > lastPosition
++                ? minimum
++                : lastPosition + interval;
++            final watch = Stopwatch()..start();
++            while (_active &&
++                !player.state.completed &&
++                watch.elapsed < const Duration(seconds: 15) &&
++                (player.state.position < target || player.state.buffering)) {
++              await Future<void>.delayed(const Duration(milliseconds: 100));
++            }
++            if (!_active) return;
++            if (player.state.completed ||
++                player.state.buffering ||
++                player.state.position < target) {
++              throw TimeoutException('Waiting for next sample');
++            }
++          }
++          if (!_active) return;
++          if (player.state.completed)
++            throw StateError('Stream ended before sample');
++          await _captureSample(player, slot);
++          lastPosition = player.state.position;
++        },
++      );
++      return;
++    }
 +    final missing = missingPreviewSlots(_cachedClips.keys);
 +    var seekFailures = 0;
 +    var lastPosition = player.state.position;
@@ -4117,13 +4295,7 @@ index 0000000..b7ae80c
 +        break;
 +      }
 +      if (!_active || player.state.completed) break;
-+      if (motion) {
-+        await _playMotionClip(player, cacheSlot: slot);
-+      } else {
-+        final frame = await _capture(player);
-+        if (!_active) return;
-+        if (frame != null) await _saveClip(slot, [frame]);
-+      }
++      await _captureSample(player, slot);
 +      lastPosition = player.state.position;
 +    }
 +  }
@@ -4291,6 +4463,7 @@ index 0000000..b7ae80c
 +    if (!preservePlayback) _timer?.cancel();
 +    setState(() {
 +      _running = true;
++      _collecting = false;
 +      _done = false;
 +      _error = null;
 +      if (!preservePlayback) {
@@ -4312,8 +4485,10 @@ index 0000000..b7ae80c
 +      if (_cacheComplete) return;
 +      if (widget.inline) {
 +        _status('Waiting for preview decoder…');
-+        await _inlineQueue.run(
++        await inlinePreviewCollectionQueue.run(
 +          isActive: () => _active,
++          priority: widget.inlinePriority,
++          visiblePriority: widget.visiblePriority,
 +          collect: () async {
 +            // A preceding tile or popup might have finished this source while
 +            // we waited. Read the disk again before making a network request.
@@ -4321,7 +4496,17 @@ index 0000000..b7ae80c
 +            if (!_active) return;
 +            setState(() => _cachedClips.addAll(latest));
 +            _tryAdvance();
-+            if (!_cacheComplete) await _collectMissing();
++            if (_cacheComplete) return;
++            final collectionChanged = widget.onCollectionChanged;
++            setState(() => _collecting = true);
++            try {
++              collectionChanged?.call(true);
++              await _collectMissing();
++            } finally {
++              // Clear the active badge BEFORE the next queue job is admitted.
++              if (_active) setState(() => _collecting = false);
++              collectionChanged?.call(false);
++            }
 +          },
 +        );
 +      } else {
@@ -4389,7 +4574,10 @@ index 0000000..b7ae80c
 +      if (!_active || _cacheComplete) break;
 +      try {
 +        await _decode(url, e, software: software);
-+        // Normal completion with inaccessible targets is not a codec error.
++        if (widget.inline && _active && !_cacheComplete) {
++          throw StateError('Some preview samples could not be cached');
++        }
++        // Popup completion with inaccessible targets remains resumable.
 +        break;
 +      } catch (error) {
 +        if (_cacheComplete) break;
@@ -4414,6 +4602,7 @@ index 0000000..b7ae80c
 +  void dispose() {
 +    _timer?.cancel();
 +    if (!_closed.isCompleted) _closed.complete();
++    if (widget.inline) inlinePreviewCollectionQueue.reconsider();
 +    super.dispose();
 +  }
 +
@@ -4453,7 +4642,7 @@ index 0000000..b7ae80c
 +            if (widget.inline) ...[
 +              if (_cachedFrame == null)
 +                Center(
-+                  child: _running
++                  child: _collecting
 +                      ? const SizedBox(
 +                          width: 18,
 +                          height: 18,
@@ -4483,7 +4672,7 @@ index 0000000..b7ae80c
 +                    ),
 +                  ),
 +                ),
-+              if (_cachedClips.isNotEmpty)
++              if (_running || _done || _cachedClips.isNotEmpty)
 +                Positioned(
 +                  bottom: 2,
 +                  right: 2,
@@ -4498,7 +4687,12 @@ index 0000000..b7ae80c
 +                        vertical: 1,
 +                      ),
 +                      child: Text(
-+                        '${_cachedClips.length}/$previewFrameCount',
++                        inlinePreviewBadge(
++                          cached: _cachedClips.length,
++                          total: previewFrameCount,
++                          collecting: _collecting,
++                          waiting: _running && !_collecting,
++                        ),
 +                        style: const TextStyle(
 +                          color: Colors.white,
 +                          fontSize: 10,
@@ -5921,13 +6115,14 @@ index 9a114d6..9f8dce7 100644
              .cast<TorboxTorrent>();
 diff --git a/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart b/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart
 new file mode 100644
-index 0000000..e1a1415
+index 0000000..681063b
 --- /dev/null
 +++ b/lib/features/torbox_downloads/presentation/torbox_library_preview_thumbnail.dart
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,316 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
++import 'package:flutter/rendering.dart';
 +
 +import '../../../models/playlist_entry.dart';
 +import '../../../models/torbox_torrent.dart';
@@ -5946,11 +6141,13 @@ index 0000000..e1a1415
 +    super.key,
 +    required this.torrent,
 +    required this.apiKey,
++    required this.priority,
 +    required this.canContinue,
 +  });
 +
 +  final TorboxTorrent torrent;
 +  final String apiKey;
++  final int priority;
 +  final bool Function() canContinue;
 +
 +  @override
@@ -5960,8 +6157,75 @@ index 0000000..e1a1415
 +
 +class _TorboxLibraryPreviewThumbnailState
 +    extends State<TorboxLibraryPreviewThumbnail>
-+    with WidgetsBindingObserver {
++    with
++        WidgetsBindingObserver,
++        AutomaticKeepAliveClientMixin<TorboxLibraryPreviewThumbnail> {
 +  bool _foreground = true;
++  bool _collecting = false;
++  bool _reconsiderScheduled = false;
++  ScrollPosition? _scrollPosition;
++
++  // Pending rows are ordinary lazy list children. Only a job already admitted
++  // may remain mounted if it scrolls out of view, until its last save/failure.
++  @override
++  bool get wantKeepAlive => _collecting;
++
++  void _collectionChanged(bool value) {
++    if (!mounted || _collecting == value) return;
++    _collecting = value;
++    updateKeepAlive();
++  }
++
++  int? _visiblePriority() {
++    if (!mounted || !_foreground || !widget.canContinue()) return null;
++    try {
++      final render = context.findRenderObject();
++      if (render is! RenderBox || !render.attached || !render.hasSize)
++        return null;
++      final ancestor = RenderAbstractViewport.maybeOf(render);
++      if (ancestor is! RenderBox) return null;
++      final viewport = ancestor as RenderBox;
++      if (!viewport.attached || !viewport.hasSize) return null;
++      final bounds = MatrixUtils.transformRect(
++        render.getTransformTo(viewport),
++        Offset.zero & render.size,
++      );
++      return bounds.overlaps(Offset.zero & viewport.size)
++          ? widget.priority
++          : null;
++    } catch (_) {
++      return null;
++    }
++  }
++
++  void _scheduleReconsider() {
++    if (!mounted || _reconsiderScheduled) return;
++    _reconsiderScheduled = true;
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      _reconsiderScheduled = false;
++      if (!mounted) return;
++      inlinePreviewCollectionQueue.reconsider();
++      _TorboxPreviewContentState._metadataQueue.reconsider();
++    });
++  }
++
++  @override
++  void didChangeDependencies() {
++    super.didChangeDependencies();
++    final position = Scrollable.maybeOf(context)?.position;
++    if (!identical(position, _scrollPosition)) {
++      _scrollPosition?.removeListener(_scheduleReconsider);
++      _scrollPosition = position;
++      _scrollPosition?.addListener(_scheduleReconsider);
++    }
++    _scheduleReconsider();
++  }
++
++  @override
++  void didUpdateWidget(covariant TorboxLibraryPreviewThumbnail oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (oldWidget.priority != widget.priority) _scheduleReconsider();
++  }
 +
 +  @override
 +  void initState() {
@@ -5980,12 +6244,16 @@ index 0000000..e1a1415
 +
 +  @override
 +  void dispose() {
++    _scrollPosition?.removeListener(_scheduleReconsider);
 +    WidgetsBinding.instance.removeObserver(this);
++    inlinePreviewCollectionQueue.reconsider();
++    _TorboxPreviewContentState._metadataQueue.reconsider();
 +    super.dispose();
 +  }
 +
 +  @override
 +  Widget build(BuildContext context) {
++    super.build(context);
 +    final visible =
 +        _foreground &&
 +        TickerMode.of(context) &&
@@ -6000,6 +6268,9 @@ index 0000000..e1a1415
 +              key: ValueKey((widget.torrent.id, widget.torrent.hash)),
 +              torrent: widget.torrent,
 +              apiKey: widget.apiKey,
++              priority: widget.priority,
++              visiblePriority: _visiblePriority,
++              onCollectionChanged: _collectionChanged,
 +              canContinue: widget.canContinue,
 +            )
 +          : const Icon(Icons.cloud_done_outlined),
@@ -6012,11 +6283,17 @@ index 0000000..e1a1415
 +    super.key,
 +    required this.torrent,
 +    required this.apiKey,
++    required this.priority,
++    required this.visiblePriority,
++    required this.onCollectionChanged,
 +    required this.canContinue,
 +  });
 +
 +  final TorboxTorrent torrent;
 +  final String apiKey;
++  final int priority;
++  final int? Function() visiblePriority;
++  final ValueChanged<bool> onCollectionChanged;
 +  final bool Function() canContinue;
 +
 +  @override
@@ -6030,6 +6307,7 @@ index 0000000..e1a1415
 +  final _owner = ProfileSessionMemory.captureOwner();
 +  PlaylistEntry? _entry;
 +  bool _loading = false;
++  bool _fetchingDetails = false;
 +  bool _failed = false;
 +
 +  bool get _active =>
@@ -6051,6 +6329,12 @@ index 0000000..e1a1415
 +    if (widget.torrent.files.isEmpty) unawaited(_loadDetails());
 +  }
 +
++  @override
++  void dispose() {
++    _metadataQueue.reconsider();
++    super.dispose();
++  }
++
 +  Future<void> _loadDetails() async {
 +    if (!_active || _loading) return;
 +    setState(() {
@@ -6060,7 +6344,11 @@ index 0000000..e1a1415
 +    try {
 +      await _metadataQueue.run(
 +        isActive: () => _active,
++        priority: widget.priority,
++        visiblePriority: widget.visiblePriority,
 +        collect: () async {
++          if (!_active) return;
++          setState(() => _fetchingDetails = true);
 +          if (!await _sameAccount())
 +            throw StateError('TorBox account changed.');
 +          final result = await TorboxService.getTorrents(
@@ -6085,7 +6373,11 @@ index 0000000..e1a1415
 +    } catch (_) {
 +      if (_active) setState(() => _failed = true);
 +    } finally {
-+      if (_active) setState(() => _loading = false);
++      if (_active)
++        setState(() {
++          _loading = false;
++          _fetchingDetails = false;
++        });
 +    }
 +  }
 +
@@ -6113,6 +6405,9 @@ index 0000000..e1a1415
 +        )),
 +        entry: entry,
 +        inline: true,
++        inlinePriority: widget.priority,
++        visiblePriority: widget.visiblePriority,
++        onCollectionChanged: widget.onCollectionChanged,
 +        resolvePreviewEntry: () => _resolve(entry),
 +      );
 +    }
@@ -6122,7 +6417,7 @@ index 0000000..e1a1415
 +      child: ColoredBox(
 +        color: scheme.surfaceContainerHighest,
 +        child: Center(
-+          child: _loading
++          child: _fetchingDetails
 +              ? const SizedBox(
 +                  width: 20,
 +                  height: 20,
@@ -9769,10 +10064,10 @@ index 9f3155b..2863903 100644
      _subRows.subtitleAutoSyncFocusNode.dispose();
 diff --git a/lib/screens/torbox/lite_torbox_library_screen.dart b/lib/screens/torbox/lite_torbox_library_screen.dart
 new file mode 100644
-index 0000000..5c6e4f9
+index 0000000..757bd9f
 --- /dev/null
 +++ b/lib/screens/torbox/lite_torbox_library_screen.dart
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,662 @@
 +import 'dart:async';
 +import 'package:flutter/material.dart';
 +import '../../models/torbox_torrent.dart';
@@ -10217,6 +10512,7 @@ index 0000000..5c6e4f9
 +                    leading: TorboxLibraryPreviewThumbnail(
 +                      torrent: torrent,
 +                      apiKey: key,
++                      priority: index,
 +                      canContinue: () =>
 +                          _activeKey(key) &&
 +                          !_keyLoading &&
@@ -17107,6 +17403,143 @@ index 0000000..22ef180
 +      release.complete();
 +      await Future.wait([first, second, expected, fourth]);
 +      expect(events, ['start 1', 'finish 1', 'start 3', 'start 4']);
++    },
++  );
++}
+diff --git a/test/features/sources/application/visible_preview_queue_test.dart b/test/features/sources/application/visible_preview_queue_test.dart
+new file mode 100644
+index 0000000..57a0a57
+--- /dev/null
++++ b/test/features/sources/application/visible_preview_queue_test.dart
+@@ -0,0 +1,131 @@
++import 'dart:async';
++import 'package:debrify/features/sources/application/inline_preview_queue.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void check(bool value, String label) {
++  if (!value) throw StateError(label);
++}
++
++void main() {
++  test(
++    'dynamic visible priority, non-preemption, retries and badges',
++    () async {
++      final queue = InlinePreviewQueue();
++      final started = Completer<void>(), release = Completer<void>();
++      final events = <String>[];
++      int? aPosition = 1, bPosition = 2, cPosition;
++      final first = queue.run(
++        isActive: () => true,
++        collect: () async {
++          events.add('active');
++          started.complete();
++          await release.future;
++          events.add('finished');
++        },
++      );
++      await started.future;
++      final a = queue.run(
++        isActive: () => true,
++        visiblePriority: () => aPosition,
++        collect: () async {
++          events.add('a');
++        },
++      );
++      final b = queue.run(
++        isActive: () => true,
++        visiblePriority: () => bPosition,
++        collect: () async {
++          events.add('b');
++        },
++      );
++      final c = queue.run(
++        isActive: () => true,
++        visiblePriority: () => cPosition,
++        collect: () async {
++          events.add('c');
++        },
++      );
++      aPosition = null;
++      bPosition = 0;
++      queue.reconsider();
++      check(events.join(',') == 'active', 'active item was preempted');
++      release.complete();
++      await Future.wait([first, b]);
++      check(
++        events.join(',') == 'active,finished,b',
++        'pending offscreen row started',
++      );
++      aPosition = 3;
++      cPosition = 1;
++      queue.reconsider();
++      await Future.wait([a, c]);
++      check(
++        events.join(',') == 'active,finished,b,c,a',
++        'viewport rank was wrong',
++      );
++      final cached = <int>{0, 3}, attempted = <int>[];
++      await completeInlinePreview(
++        count: 5,
++        isActive: () => true,
++        isCached: cached.contains,
++        collect: (slot) async {
++          attempted.add(slot);
++          if (slot == 1 && attempted.length == 1) throw StateError('transient');
++          cached.add(slot);
++        },
++      );
++      check(
++        attempted.join(',') == '1,1,2,4' && cached.length == 5,
++        'incomplete capture or skipped gap',
++      );
++      attempted.clear();
++      bool failed = false;
++      try {
++        await completeInlinePreview(
++          count: 8,
++          isActive: () => true,
++          isCached: (slot) => slot < 2,
++          collect: (slot) async {
++            attempted.add(slot);
++          },
++        );
++      } on StateError {
++        failed = true;
++      }
++      check(
++        failed && attempted.join(',') == '2,2',
++        'unbounded failure or skipped gap',
++      );
++      check(
++        inlinePreviewBadge(
++              cached: 2,
++              total: 8,
++              collecting: true,
++              waiting: false,
++            ) ==
++            'Loading 2/8',
++        'active badge',
++      );
++      check(
++        inlinePreviewBadge(
++              cached: 2,
++              total: 8,
++              collecting: false,
++              waiting: true,
++            ) ==
++            'Waiting 2/8',
++        'waiting badge',
++      );
++      check(
++        inlinePreviewBadge(
++              cached: 8,
++              total: 8,
++              collecting: true,
++              waiting: false,
++            ) ==
++            '8/8',
++        'complete badge',
++      );
 +    },
 +  );
 +}
