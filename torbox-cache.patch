@@ -3162,10 +3162,10 @@ index d2b1495..b1327bb 100644
  }
 diff --git a/lib/features/sources/presentation/debrid_frame_preview.dart b/lib/features/sources/presentation/debrid_frame_preview.dart
 new file mode 100644
-index 0000000..5606d01
+index 0000000..da3e3f8
 --- /dev/null
 +++ b/lib/features/sources/presentation/debrid_frame_preview.dart
-@@ -0,0 +1,1691 @@
+@@ -0,0 +1,1524 @@
 +import 'dart:async';
 +import 'dart:typed_data';
 +import 'package:flutter/material.dart';
@@ -3582,7 +3582,6 @@ index 0000000..5606d01
 +
 +class _DebridPreviewDecoderState extends State<_DebridPreviewDecoder> {
 +  final _owner = ProfileSessionMemory.captureOwner();
-+  final PreviewFrameSequence _sequence = PreviewFrameSequence();
 +  final _cache = LitePreviewCache();
 +  late final _cacheKey = previewCacheKey(
 +    widget.entry,
@@ -3592,23 +3591,36 @@ index 0000000..5606d01
 +  Map<int, List<Uint8List>> _cachedClips = {};
 +  Uint8List? _cachedFrame;
 +  bool _captureInFlight = false;
-+  bool _resumingCache = false;
++  int _displayedSlot = -1;
++  bool _waitingForNext = true;
 +  bool get _cacheComplete => missingPreviewSlots(_cachedClips.keys).isEmpty;
-+  List<int> get _cachedSlots => _cachedClips.keys.toList()..sort();
++  int get _waitingForSlot => (_displayedSlot + 1) % previewFrameCount;
++
++  // A clip may arrive while the previous sample is playing. Only advance
++  // when that sample has played through, and only to the next numbered one.
++  void _tryAdvance() {
++    if (!_active || !_waitingForNext) return;
++    final slot = nextOrderedPreviewSlot(_displayedSlot, _cachedClips.keys);
++    if (slot == null) return;
++    _playCached(slot, 0);
++  }
 +
 +  void _startCachedPlayback() {
 +    _timer?.cancel();
-+    if (_cachedClips.isNotEmpty) _playCached(_cachedSlots.first, 0);
++    _displayedSlot = -1;
++    _waitingForNext = true;
++    _tryAdvance();
 +  }
 +
 +  void _playCached(int slot, int frame) {
-+    if (!_active || _cachedClips.isEmpty) return;
++    if (!_active) return;
 +    final frames = _cachedClips[slot];
-+    if (frames == null || frame >= frames.length) {
-+      _startCachedPlayback();
-+      return;
-+    }
-+    setState(() => _cachedFrame = frames[frame]);
++    if (frames == null || frame >= frames.length) return;
++    setState(() {
++      _displayedSlot = slot;
++      _waitingForNext = false;
++      _cachedFrame = frames[frame];
++    });
 +    final last = frame == frames.length - 1;
 +    final interval = widget.settings.motion
 +        ? Duration(
@@ -3617,33 +3629,31 @@ index 0000000..5606d01
 +              (last ? widget.settings.waitBetween : Duration.zero)
 +        : widget.settings.waitBetween;
 +    _timer = Timer(interval, () {
-+      final slots = _cachedSlots;
-+      if (slots.isEmpty) return;
-+      _playCached(
-+        last ? slots[(slots.indexOf(slot) + 1) % slots.length] : slot,
-+        last ? 0 : frame + 1,
-+      );
++      if (!_active) return;
++      if (!last) {
++        _playCached(slot, frame + 1);
++      } else {
++        // Hold the last image, without cycling or skipping ahead, until its
++        // successor arrives. Wrap to 0 only if every sample has been saved.
++        setState(() => _waitingForNext = true);
++        _tryAdvance();
++      }
 +    });
 +  }
 +
-+  Future<bool> _saveClip(
-+    int index,
-+    List<Uint8List> frames, {
-+    bool publish = false,
-+  }) async {
++  Future<bool> _saveClip(int index, List<Uint8List> frames) async {
 +    final saved = await _cache.writeClip(_cacheKey, index, frames);
-+    if (saved && publish && _active) {
++    if (saved && _active) {
 +      setState(() => _cachedClips[index] = frames);
++      _tryAdvance();
 +    }
 +    return saved;
 +  }
 +
-+  List<Uint8List> get _frames => _sequence.frames;
-+  int get _index => _sequence.index;
 +  final Completer<void> _closed = Completer<void>();
 +  mkv.VideoController? _controller;
 +  Timer? _timer;
-+  bool _done = false, _running = false, _motionVisible = false;
++  bool _done = false, _running = false;
 +  String _stage = 'Resolving streaming link…';
 +  String? _error;
 +  bool get _active => mounted && _owner == ProfileSessionMemory.captureOwner();
@@ -3653,24 +3663,6 @@ index 0000000..5606d01
 +    WidgetsBinding.instance.addPostFrameCallback((_) {
 +      if (_active) unawaited(_sample());
 +    });
-+  }
-+
-+  void _startSlideshow() {
-+    _timer?.cancel();
-+    if (_frames.length < 2) return;
-+    // Start a fresh interval after the final capture. The last newly captured
-+    // image remains on screen for a full interval before wrapping to the first.
-+    _timer = Timer.periodic(widget.settings.waitBetween, (_) {
-+      if (_active && _sequence.complete) setState(_sequence.advance);
-+    });
-+  }
-+
-+  Future<void> _showFrame(Uint8List frame, int slot) async {
-+    if (_active) {
-+      final index = _frames.length;
-+      setState(() => _sequence.append(frame));
-+      if (_frames.length > index) await _saveClip(slot, [frame], publish: true);
-+    }
 +  }
 +
 +  Future<T> _whileOpen<T>(Future<T> operation, Duration timeout) =>
@@ -3769,7 +3761,6 @@ index 0000000..5606d01
 +      await _whileOpen(player.play(), const Duration(seconds: 10));
 +    }
 +    if (!_active) return;
-+    if (!_motionVisible) setState(() => _motionVisible = true);
 +    var previous = player.state.position;
 +    var played = Duration.zero;
 +    final stalled = Stopwatch()..start();
@@ -3783,6 +3774,7 @@ index 0000000..5606d01
 +        !_cachedClips.containsKey(slot);
 +    var finishedClip = false;
 +    final cadence = Stopwatch()..start();
++    Future<void>? pendingCapture;
 +    void capture() {
 +      if (!accepting ||
 +          _captureInFlight ||
@@ -3793,7 +3785,7 @@ index 0000000..5606d01
 +      _captureInFlight = true;
 +      cadence.reset();
 +      // Capture decoded images asynchronously without pausing the native video.
-+      unawaited(() async {
++      pendingCapture = () async {
 +        try {
 +          final frame = await player.screenshot(
 +            format: 'image/jpeg',
@@ -3813,7 +3805,8 @@ index 0000000..5606d01
 +        } finally {
 +          _captureInFlight = false;
 +        }
-+      }());
++      }();
++      unawaited(pendingCapture!);
 +    }
 +
 +    try {
@@ -3840,96 +3833,39 @@ index 0000000..5606d01
 +      finishedClip =
 +          played >= widget.settings.clipDuration || player.state.completed;
 +    } finally {
++      if (finishedClip && accepting && _active && pendingCapture != null) {
++        try {
++          await pendingCapture!.timeout(const Duration(milliseconds: 400));
++        } on TimeoutException {
++          /* Use frames already collected. */
++        }
++      }
 +      accepting = false;
 +      // Closing halfway through a clip must leave the slot eligible for resume.
 +      if (finishedClip &&
 +          frames.isNotEmpty &&
 +          slot != null &&
 +          !_cachedClips.containsKey(slot)) {
-+        await _saveClip(slot, frames, publish: true);
++        await _saveClip(slot, frames);
 +      }
-+    }
-+  }
-+
-+  Future<void> _waitBetweenMotionClips(mk.Player player) async {
-+    final wait = widget.settings.waitBetween;
-+    if (!_active || wait <= Duration.zero) return;
-+    if (!player.state.completed) {
-+      await _whileOpen(player.pause(), const Duration(seconds: 10));
-+    }
-+    await _whileOpen(
-+      Future<void>.delayed(wait),
-+      wait + const Duration(seconds: 2),
-+    );
-+  }
-+
-+  /// Show real muted video, jump to the next sampled position and wrap after
-+  /// the eighth. Use one decoder and retain only bounded frame samples.
-+  /// A non-seekable source falls back to sequential playback.
-+  Future<void> _playMotionPreview(mk.Player player, Duration startAt) async {
-+    final firstAt = startAt;
-+    await _playMotionClip(
-+      player,
-+      cacheSlot: 0,
-+    ); // first clip begins immediately
-+    var points = <Duration>[];
-+    var next = 1;
-+    var sequentialSlot = 1;
-+    var failedSeeks = 0;
-+    var seekable = true;
-+    while (_active) {
-+      if (points.isEmpty && seekable) {
-+        points = motionPreviewTargets(
-+          player.state.duration,
-+          firstAt,
-+          widget.settings.clipDuration,
-+        );
-+        if (points.isNotEmpty) next = 1 % points.length;
-+      }
-+      await _waitBetweenMotionClips(player);
-+      if (!_active) return;
-+      int? cacheSlot;
-+      if (seekable && points.isNotEmpty) {
-+        final slot = next;
-+        final target = points[slot];
-+        next = (next + 1) % points.length;
-+        try {
-+          _status('Loading preview clip…');
-+          await _whileOpen(player.seek(target), const Duration(seconds: 12));
-+          if (!_active) return;
-+          if (!player.state.playing) {
-+            await _whileOpen(player.play(), const Duration(seconds: 10));
-+          }
-+          await _waitForSeek(
-+            player,
-+            target,
-+            tolerance: const Duration(seconds: 2),
-+          );
-+          failedSeeks = 0;
-+          cacheSlot = slot; // Only save successful, correctly positioned seeks.
-+        } catch (_) {
-+          if (!_active) return;
-+          if (++failedSeeks >= 2) seekable = false;
-+          if (player.state.completed) {
-+            throw StateError(
-+              'This source cannot seek to another preview clip.',
-+            );
-+          }
-+        }
-+      } else if (player.state.completed) {
-+        // With neither duration nor seeking, another jump can't be made
-+        // correctly. Let the retry action choose a fresh stream instead.
-+        throw StateError('This preview stream has ended.');
-+      }
-+      if (points.isEmpty && player.state.duration <= Duration.zero) {
-+        cacheSlot = sequentialSlot++;
-+      }
-+      await _playMotionClip(player, cacheSlot: cacheSlot);
 +    }
 +  }
 +
 +  /// Keep cached playback visible while seeking only to missing sample slots.
 +  Future<void> _resumeMissingSamples(mk.Player player, Duration startAt) async {
++    final motion = widget.settings.motion;
++    // First sample is captured immediately after opening at the selected
++    // starting timestamp; don't wait for the duration lookup first.
++    if (!_cachedClips.containsKey(0) && _active) {
++      _status('Caching ${motion ? "clip" : "frame"} 1/$previewFrameCount…');
++      if (motion) {
++        await _playMotionClip(player, cacheSlot: 0);
++      } else {
++        final first = await _capture(player);
++        if (_active && first != null) await _saveClip(0, [first]);
++      }
++    }
++    if (!_active || _cacheComplete) return;
 +    var duration = player.state.duration;
 +    if (duration <= Duration.zero) {
 +      try {
@@ -3942,7 +3878,6 @@ index 0000000..5606d01
 +      }
 +    }
 +    if (!_active) return;
-+    final motion = widget.settings.motion;
 +    final points = motion
 +        ? motionPreviewTargets(duration, startAt, widget.settings.clipDuration)
 +        : [startAt, ...remainingPreviewTargets(duration, startAt)];
@@ -4006,7 +3941,7 @@ index 0000000..5606d01
 +      } else {
 +        final frame = await _capture(player);
 +        if (!_active) return;
-+        if (frame != null) await _saveClip(slot, [frame], publish: true);
++        if (frame != null) await _saveClip(slot, [frame]);
 +      }
 +      lastPosition = player.state.position;
 +    }
@@ -4122,102 +4057,10 @@ index 0000000..5606d01
 +        }
 +      }
 +      if (!_active) return;
-+      if (_resumingCache) {
-+        await _resumeMissingSamples(p, startAt);
-+        return;
-+      }
-+      if (widget.settings.motion) {
-+        await _playMotionPreview(p, startAt);
-+        return;
-+      }
-+      _status('Capturing first preview frame…');
-+      final firstFrame = await _capture(p);
-+      if (!_active) return;
-+      if (firstFrame == null) {
++      await _resumeMissingSamples(p, startAt);
++      if (_active && _cachedClips.isEmpty) {
 +        throw StateError(
-+          reportedDecoderError ?? 'Decoder returned no first screenshot',
-+        );
-+      }
-+      // Publish immediately. Duration discovery, later seeks and slideshow
-+      // timing must never hold the first image back.
-+      await _showFrame(firstFrame, 0);
-+      var lastCapturedPosition = p.state.position;
-+
-+      var duration = p.state.duration;
-+      if (duration <= Duration.zero) {
-+        _status('Reading remaining video duration…');
-+        try {
-+          duration = await _whileOpen(
-+            p.stream.duration.firstWhere((d) => d > Duration.zero),
-+            const Duration(seconds: 10),
-+          );
-+        } on TimeoutException {
-+          /* A non-seekable stream can still be sampled sequentially. */
-+        }
-+      }
-+      if (!_active) return;
-+      // The position event can lag the first rendered frame. Plan from at
-+      // least the requested starting point, so no subsequent seek goes back.
-+      final targets = remainingPreviewTargets(duration, startAt);
-+      var failedSeeks = 0;
-+      for (var index = 0; index < targets.length; index++) {
-+        final target = targets[index];
-+        if (!_active || _frames.length >= previewFrameCount) break;
-+        if (target <= lastCapturedPosition) continue;
-+        _status('Capturing frame ${_frames.length + 1} of $previewFrameCount…');
-+        try {
-+          await _whileOpen(p.seek(target), const Duration(seconds: 12));
-+          await _waitForSeek(p, target);
-+          final frame = await _capture(p);
-+          if (!_active) return;
-+          if (frame == null) throw StateError('Decoder returned no screenshot');
-+          final capturedAt = p.state.position;
-+          if (capturedAt <= lastCapturedPosition) continue;
-+          await _showFrame(frame, index + 1);
-+          lastCapturedPosition = capturedAt;
-+          failedSeeks = 0;
-+        } catch (_) {
-+          failedSeeks++;
-+          // Don't waste time repeating inaccessible distant seeks.
-+          if (failedSeeks >= 2) break;
-+        }
-+      }
-+      if (_frames.length < previewFrameCount && _active) {
-+        // A non-seekable stream can still be sampled in chronological order.
-+        // Keep the displayed first snapshot rather than reopening at zero.
-+        for (var i = _frames.length; i < previewFrameCount && _active; i++) {
-+          _status('Capturing frame ${i + 1} of $previewFrameCount…');
-+          final before = lastCapturedPosition;
-+          final watch = Stopwatch()..start();
-+          // Wait only for a new later position so frames never repeat or
-+          // go backward while sampling; don't dwell between captures.
-+          while (_active &&
-+              watch.elapsed < const Duration(seconds: 8) &&
-+              (p.state.buffering ||
-+                  (p.state.width ?? 0) <= 0 ||
-+                  p.state.position <=
-+                      before + const Duration(milliseconds: 750))) {
-+            await Future<void>.delayed(const Duration(milliseconds: 100));
-+          }
-+          if (!_active ||
-+              p.state.buffering ||
-+              (p.state.width ?? 0) <= 0 ||
-+              p.state.position <= before)
-+            break;
-+          final frame = await _capture(p);
-+          if (!_active) return;
-+          if (frame == null) break;
-+          if (duration <= Duration.zero) {
-+            await _showFrame(frame, i);
-+          } else {
-+            setState(() => _sequence.append(frame));
-+          }
-+          lastCapturedPosition = p.state.position;
-+        }
-+      }
-+      if (_frames.isEmpty) {
-+        throw StateError(
-+          reportedDecoderError ?? 'No decoded screenshots returned',
++          reportedDecoderError ?? 'No decoded samples could be saved',
 +        );
 +      }
 +    } catch (error) {
@@ -4233,7 +4076,6 @@ index 0000000..5606d01
 +        if (_active)
 +          setState(() {
 +            _controller = null;
-+            _motionVisible = false;
 +          });
 +        // Keep the lease until native output teardown completes; letting
 +        // another preview/player overlap is unsafe on Apple platforms.
@@ -4263,29 +4105,32 @@ index 0000000..5606d01
 +    await _sample();
 +  }
 +
-+  Future<void> _sample() async {
++  Future<void> _sample({bool preservePlayback = false}) async {
 +    if (!_active || _running) return;
-+    _timer?.cancel();
++    if (!preservePlayback) _timer?.cancel();
 +    setState(() {
 +      _running = true;
 +      _done = false;
-+      _motionVisible = false;
 +      _error = null;
-+      _sequence.reset();
-+      _cachedFrame = null;
-+      _cachedClips = {};
-+      _resumingCache = false;
++      if (!preservePlayback) {
++        _cachedFrame = null;
++        _cachedClips = {};
++        _displayedSlot = -1;
++        _waitingForNext = true;
++      }
 +    });
 +    try {
-+      _cachedClips = await _cache.readIndexed(_cacheKey);
++      final disk = await _cache.readIndexed(_cacheKey);
 +      if (!_active) return;
-+      if (_cachedClips.isNotEmpty) {
++      setState(() => _cachedClips.addAll(disk));
++      if (preservePlayback) {
++        _tryAdvance();
++      } else {
 +        _startCachedPlayback();
-+        if (_cacheComplete) return;
-+        _resumingCache = true;
 +      }
++      if (_cacheComplete) return;
 +      _status(
-+        _resumingCache
++        _cachedClips.isNotEmpty
 +            ? 'Fetching missing preview samples…'
 +            : 'Resolving streaming link…',
 +      );
@@ -4320,11 +4165,13 @@ index 0000000..5606d01
 +      if (url.isEmpty) throw StateError('Empty streaming link');
 +      String? hardwareError;
 +      for (final software in [false, true]) {
-+        if (!_active || _frames.isNotEmpty) break;
++        if (!_active || _cacheComplete) break;
 +        try {
 +          await _decode(url, e, software: software);
++          // Normal completion with inaccessible targets is not a codec error.
++          break;
 +        } catch (error) {
-+          if (_frames.isNotEmpty) break;
++          if (_cacheComplete) break;
 +          final detail =
 +              '${_stage.replaceAll('…', '')}: ${previewErrorDetail(error)}';
 +          if (software) {
@@ -4335,9 +4182,8 @@ index 0000000..5606d01
 +            );
 +          }
 +          if (_stage == 'Initializing media engine…' ||
-+              _stage == 'Waiting for video output…') {
-+            rethrow; // Neither failure is codec-specific.
-+          }
++              _stage == 'Waiting for video output…')
++            rethrow;
 +          hardwareError = detail;
 +        }
 +      }
@@ -4348,24 +4194,14 @@ index 0000000..5606d01
 +    } finally {
 +      _running = false;
 +      if (_active) {
-+        if (widget.settings.motion &&
-+            _cachedFrame == null &&
-+            _cachedClips.isNotEmpty) {
-+          _startCachedPlayback();
-+        }
-+        final failure = _error ?? 'No decoded video frames were returned.';
++        final failure = _error ?? 'Some preview samples could not be cached.';
 +        setState(() {
 +          _done = true;
-+          _sequence.finish();
-+          if (_frames.isEmpty && _cachedFrame == null) _error = failure;
++          if (!_cacheComplete) _error = failure;
 +        });
-+        if (_cachedFrame == null) {
-+          if (_frames.isEmpty) {
-+            widget.onFailure?.call(failure);
-+          } else {
-+            _startSlideshow();
-+          }
-+        }
++        if (_cachedClips.isEmpty) widget.onFailure?.call(failure);
++        // Never restart or wrap a partial sequence when loading stops.
++        _tryAdvance();
 +      }
 +    }
 +  }
@@ -4397,56 +4233,72 @@ index 0000000..5606d01
 +                fit: BoxFit.contain,
 +                wakelock: false,
 +              ),
-+            if (_cachedFrame != null)
-+              Image.memory(
-+                _cachedFrame!,
-+                fit: BoxFit.contain,
-+                gaplessPlayback: true,
-+                cacheWidth: 800,
-+              )
-+            else if (_frames.isNotEmpty)
-+              Image.memory(
-+                _frames[_index],
-+                fit: BoxFit.contain,
-+                gaplessPlayback: true,
-+                cacheWidth: 800,
-+              )
-+            else if (_done)
++            // The native decoder remains mounted but its seeks never leak
++            // into the ordered visible preview, including letterbox areas.
++            ColoredBox(
++              color: Colors.black,
++              child: _cachedFrame == null
++                  ? const SizedBox.expand()
++                  : Image.memory(
++                      _cachedFrame!,
++                      fit: BoxFit.contain,
++                      gaplessPlayback: true,
++                      cacheWidth: 800,
++                    ),
++            ),
++            if (_cachedFrame == null)
 +              Center(
 +                child: SingleChildScrollView(
-+                  padding: const EdgeInsets.all(8),
++                  padding: const EdgeInsets.all(12),
 +                  child: Column(
 +                    mainAxisSize: MainAxisSize.min,
 +                    children: [
++                      if (_running)
++                        const CircularProgressIndicator(color: Colors.white),
++                      const SizedBox(height: 8),
 +                      Text(
-+                        _error ?? 'Preview unavailable',
++                        _done ? (_error ?? 'Preview unavailable') : _stage,
 +                        textAlign: TextAlign.center,
 +                        style: const TextStyle(color: Colors.white),
 +                      ),
-+                      TextButton(
-+                        onPressed: _sample,
-+                        child: const Text('Retry preview'),
-+                      ),
++                      if (_done)
++                        TextButton(
++                          onPressed: () => _sample(preservePlayback: true),
++                          child: const Text('Retry missing samples'),
++                        ),
 +                    ],
 +                  ),
 +                ),
 +              )
-+            else if (!_motionVisible)
++            else if (_waitingForNext && !_cacheComplete)
 +              Align(
-+                alignment: Alignment.bottomCenter,
-+                child: ColoredBox(
-+                  color: Colors.black87,
-+                  child: Padding(
-+                    padding: const EdgeInsets.all(8),
-+                    child: Text(
-+                      _stage,
-+                      textAlign: TextAlign.center,
-+                      style: const TextStyle(color: Colors.white),
++                alignment: Alignment.bottomLeft,
++                child: Padding(
++                  padding: const EdgeInsets.only(left: 8, bottom: 8),
++                  child: DecoratedBox(
++                    decoration: BoxDecoration(
++                      color: Colors.black54,
++                      borderRadius: BorderRadius.circular(8),
++                    ),
++                    child: Padding(
++                      padding: const EdgeInsets.symmetric(
++                        horizontal: 6,
++                        vertical: 3,
++                      ),
++                      child: Text(
++                        _running
++                            ? 'Waiting for ${_waitingForSlot + 1}/$previewFrameCount…'
++                            : 'Paused at ${_displayedSlot + 1}/$previewFrameCount',
++                        style: const TextStyle(
++                          color: Colors.white,
++                          fontSize: 11,
++                        ),
++                      ),
 +                    ),
 +                  ),
 +                ),
 +              ),
-+            if (_cachedFrame != null)
++            if (_cachedClips.isNotEmpty && _cachedFrame != null)
 +              Positioned(
 +                top: 4,
 +                right: 4,
@@ -4458,7 +4310,9 @@ index 0000000..5606d01
 +                  style: IconButton.styleFrom(backgroundColor: Colors.black54),
 +                  onPressed: _running
 +                      ? null
-+                      : (_cacheComplete ? _refreshPreview : _sample),
++                      : (_cacheComplete
++                            ? _refreshPreview
++                            : () => _sample(preservePlayback: true)),
 +                  icon: Icon(
 +                    _cacheComplete
 +                        ? Icons.refresh
@@ -4466,7 +4320,7 @@ index 0000000..5606d01
 +                  ),
 +                ),
 +              ),
-+            if (_cachedFrame != null)
++            if (_cachedClips.isNotEmpty)
 +              Positioned(
 +                right: 8,
 +                bottom: 8,
@@ -4481,28 +4335,7 @@ index 0000000..5606d01
 +                      vertical: 3,
 +                    ),
 +                    child: Text(
-+                      '${_resumingCache && _running && !_cacheComplete ? "Caching" : "Cached"} · ${_cachedClips.length}/$previewFrameCount',
-+                      style: const TextStyle(color: Colors.white, fontSize: 11),
-+                    ),
-+                  ),
-+                ),
-+              ),
-+            if (_frames.isNotEmpty && !_done)
-+              Positioned(
-+                right: 8,
-+                bottom: 8,
-+                child: DecoratedBox(
-+                  decoration: BoxDecoration(
-+                    color: Colors.black54,
-+                    borderRadius: BorderRadius.circular(8),
-+                  ),
-+                  child: Padding(
-+                    padding: const EdgeInsets.symmetric(
-+                      horizontal: 6,
-+                      vertical: 3,
-+                    ),
-+                    child: Text(
-+                      '${_frames.length}/$previewFrameCount',
++                      '${_running && !_cacheComplete ? "Caching" : "Cached"} · ${_cachedClips.length}/$previewFrameCount',
 +                      style: const TextStyle(color: Colors.white, fontSize: 11),
 +                    ),
 +                  ),
@@ -12258,10 +12091,10 @@ index 0000000..bb080b7
 +    : '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
 diff --git a/lib/services/lite_preview_cache.dart b/lib/services/lite_preview_cache.dart
 new file mode 100644
-index 0000000..b6f8ba3
+index 0000000..f197548
 --- /dev/null
 +++ b/lib/services/lite_preview_cache.dart
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,262 @@
 +import 'dart:convert';
 +import 'dart:io';
 +import 'dart:typed_data';
@@ -12310,6 +12143,21 @@ index 0000000..b6f8ba3
 +    for (var i = 0; i < count; i++)
 +      if (!present.contains(i)) i,
 +  ];
++}
++
++/// Advance by exactly one numbered sample, never jump a gap or wrap a
++/// partial preview. The caller waits on the current image until this succeeds.
++/// current == -1 means the initial sample.
++int? nextOrderedPreviewSlot(
++  int current,
++  Iterable<int> cached, {
++  int count = LitePreviewCache.maxClips,
++}) {
++  if (count <= 0 || current < -1 || current >= count) return null;
++  final present = cached.toSet();
++  final next = current + 1;
++  if (next < count) return present.contains(next) ? next : null;
++  return missingPreviewSlots(present, count: count).isEmpty ? 0 : null;
 +}
 +
 +class PreviewCacheStats {
@@ -15551,10 +15399,10 @@ index 0000000..3e5e7c4
 +}
 diff --git a/test/features/discover/lite_v39_test.dart b/test/features/discover/lite_v39_test.dart
 new file mode 100644
-index 0000000..98265cb
+index 0000000..78a6c11
 --- /dev/null
 +++ b/test/features/discover/lite_v39_test.dart
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,235 @@
 +import 'dart:io';
 +import 'dart:typed_data';
 +
@@ -15705,6 +15553,28 @@ index 0000000..98265cb
 +      }
 +    });
 +
++    test('ordered playback holds gaps and only loops on a complete cache', () {
++      final slots = <int>{0, 1, 4, 6};
++      expect(nextOrderedPreviewSlot(-1, slots), 0);
++      expect(nextOrderedPreviewSlot(0, slots), 1);
++      expect(nextOrderedPreviewSlot(1, slots), isNull); // Must not jump to 4.
++      slots.add(2);
++      expect(nextOrderedPreviewSlot(1, slots), 2);
++      expect(nextOrderedPreviewSlot(2, slots), isNull);
++      slots.add(3);
++      expect(nextOrderedPreviewSlot(2, slots), 3);
++      expect(nextOrderedPreviewSlot(3, slots), 4);
++      expect(nextOrderedPreviewSlot(4, slots), isNull);
++      expect(nextOrderedPreviewSlot(7, slots), isNull); // No incomplete wrap.
++      slots.addAll([5, 7]);
++      expect(nextOrderedPreviewSlot(7, slots), 0);
++      expect(nextOrderedPreviewSlot(-1, {1, 2, 3}), isNull);
++      final full = List.generate(8, (i) => i);
++      expect(
++        [for (var i = -1; i < 8; i++) nextOrderedPreviewSlot(i, full)],
++        [0, 1, 2, 3, 4, 5, 6, 7, 0],
++      );
++    });
 +    test('corrupt clip leaves its original slot missing', () async {
 +      final key = previewCacheKey(entry, 1000);
 +      final cache = LitePreviewCache();

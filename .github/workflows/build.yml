@@ -19,6 +19,10 @@ on:
         description: Skip cache restore and save
         default: false
         type: boolean
+      full_cache:
+        description: Enable large Flutter SDK and incremental Xcode caches
+        default: false
+        type: boolean
       build_id:
         description: Unique dispatch attempt identifier
         required: true
@@ -59,7 +63,7 @@ jobs:
         with:
           flutter-version: '3.44.8'
           channel: stable
-          cache: ${{ !inputs.no_cache }}
+          cache: ${{ inputs.full_cache && !inputs.no_cache }}
           pub-cache: ${{ !inputs.no_cache }}
           pub-cache-key: "debrify-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles('upstream/pubspec.lock') }}"
       - name: Resolve Flutter dependencies
@@ -95,7 +99,7 @@ jobs:
       - name: Lite limit, dropdown and cached-library regression tests
         working-directory: upstream
         run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_controls_test.dart test/features/torbox_downloads/lite_torbox_cached_library_test.dart
-      - name: Lite resumable preview-cache, saved-scan names and release-date tests
+      - name: Lite ordered and resumable preview-cache, saved-scan names and release-date tests
         working-directory: upstream
         run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_v39_test.dart
       - name: Run current-file download regression tests
@@ -153,7 +157,7 @@ jobs:
             ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
           key: debrify-spm-v1-${{ inputs.runner }}-${{ runner.arch }}-${{ steps.native-key.outputs.toolchain }}-${{ hashFiles('upstream/pubspec.lock', 'upstream/ios/**/Package.resolved', 'upstream/ios/**/Package.swift', 'upstream/ios/Runner.xcodeproj/project.pbxproj') }}
       - name: Restore incremental Xcode build cache (public builds)
-        if: ${{ !inputs.no_cache && !github.event.repository.private }}
+        if: ${{ inputs.full_cache && !inputs.no_cache && !github.event.repository.private }}
         uses: actions/cache/restore@v4
         id: xcode-cache
         continue-on-error: true
@@ -170,13 +174,13 @@ jobs:
       - name: Report cache status
         if: ${{ !inputs.no_cache }}
         run: |
-          echo "Flutter SDK: ${{ steps.flutter-setup.outputs.CACHE-HIT || 'miss' }}"
+          echo "Flutter SDK: ${{ inputs.full_cache && (steps.flutter-setup.outputs.CACHE-HIT || 'miss') || 'disabled' }}"
           echo "Dart dependencies: ${{ steps.flutter-setup.outputs.PUB-CACHE-HIT || 'miss' }}"
           echo "CocoaPods exact cache: ${{ steps.pods-cache.outputs.cache-hit || 'miss' }}"
           echo "Swift packages exact cache: ${{ steps.spm-cache.outputs.cache-hit || 'miss' }}"
-          echo "Xcode exact cache: ${{ steps.xcode-cache.outputs.cache-hit || 'miss/partial/disabled' }}"
+          echo "Xcode exact cache: ${{ inputs.full_cache && (steps.xcode-cache.outputs.cache-hit || 'miss/partial') || 'disabled' }}"
       - name: Ensure fresh app and Dart outputs
-        if: ${{ !inputs.no_cache && !github.event.repository.private }}
+        if: ${{ inputs.full_cache && !inputs.no_cache && !github.event.repository.private }}
         shell: bash
         run: |
           if [ -d upstream/build/ios ]; then
@@ -199,7 +203,7 @@ jobs:
         if: ${{ !inputs.no_cache }}
         shell: bash
         run: |
-          python3 - <<'PYCODE'
+          FULL_CACHE=${{ inputs.full_cache }} python3 - <<'PYCODE'
           import glob, os, subprocess
           from pathlib import Path
           groups = {
@@ -210,6 +214,10 @@ jobs:
           limits = {'pods': 1024, 'spm': 2048, 'xcode': 3072}
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               for name, patterns in groups.items():
+                  if name == 'xcode' and os.environ.get('FULL_CACHE') != 'true':
+                      print('xcode: disabled (lightweight cache mode)')
+                      out.write('xcode=false\n')
+                      continue
                   matches = set()
                   for pattern in patterns:
                       matches.update(glob.glob(os.path.expanduser(pattern), recursive=True))
@@ -241,7 +249,7 @@ jobs:
             ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
           key: ${{ steps.spm-cache.outputs.cache-primary-key }}
       - name: Save incremental Xcode build cache (public builds)
-        if: ${{ !inputs.no_cache && !github.event.repository.private && steps.xcode-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.xcode == 'true' }}
+        if: ${{ inputs.full_cache && !inputs.no_cache && !github.event.repository.private && steps.xcode-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.xcode == 'true' }}
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
@@ -280,13 +288,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
           cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
           cd "$RUNNER_TEMP/debrify-package"
-          zip -qry Debrify-Lite-v40.ipa Payload
-          unzip -tq Debrify-Lite-v40.ipa
+          zip -qry Debrify-Lite-v41.ipa Payload
+          unzip -tq Debrify-Lite-v41.ipa
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Debrify-Lite-v40
-          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v40.ipa
+          name: Debrify-Lite-v41
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v41.ipa
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
