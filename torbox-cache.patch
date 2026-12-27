@@ -3420,10 +3420,10 @@ index 0000000..725e88d
 +}
 diff --git a/lib/features/sources/presentation/debrid_frame_preview.dart b/lib/features/sources/presentation/debrid_frame_preview.dart
 new file mode 100644
-index 0000000..efa4f03
+index 0000000..b054b8b
 --- /dev/null
 +++ b/lib/features/sources/presentation/debrid_frame_preview.dart
-@@ -0,0 +1,1710 @@
+@@ -0,0 +1,1727 @@
 +import 'dart:async';
 +import 'dart:typed_data';
 +import 'package:flutter/material.dart';
@@ -3937,6 +3937,18 @@ index 0000000..efa4f03
 +    });
 +  }
 +
++  // Show the first decoded image immediately, even while slot zero is still
++  // being assembled. The ordered player advances only after the clip is saved.
++  void _showFirstFrame(int slot, Uint8List frame) {
++    if (slot == 0 &&
++        _active &&
++        _displayedSlot == -1 &&
++        _cachedFrame == null &&
++        !_cachedClips.containsKey(0)) {
++      setState(() => _cachedFrame = frame);
++    }
++  }
++
 +  Future<bool> _saveClip(int index, List<Uint8List> frames) async {
 +    final saved = await _cache.writeClip(_cacheKey, index, frames);
 +    if (saved && _active) {
@@ -4096,6 +4108,8 @@ index 0000000..efa4f03
 +              bytes + frame.length + 4 <= LitePreviewCache.maxClipBytes) {
 +            frames.add(frame);
 +            bytes += frame.length + 4;
++            if (frames.length == 1 && slot != null)
++              _showFirstFrame(slot, frame);
 +          }
 +        } catch (_) {
 +          /* Caching is best effort. */
@@ -4153,7 +4167,10 @@ index 0000000..efa4f03
 +      await _playMotionClip(player, cacheSlot: slot);
 +    } else {
 +      final frame = await _capture(player);
-+      if (_active && frame != null) await _saveClip(slot, [frame]);
++      if (_active && frame != null) {
++        _showFirstFrame(slot, frame);
++        await _saveClip(slot, [frame]);
++      }
 +    }
 +  }
 +
@@ -13194,10 +13211,10 @@ index 0000000..bb080b7
 +    : '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
 diff --git a/lib/services/lite_preview_cache.dart b/lib/services/lite_preview_cache.dart
 new file mode 100644
-index 0000000..f3e5419
+index 0000000..95e2d47
 --- /dev/null
 +++ b/lib/services/lite_preview_cache.dart
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,321 @@
 +import 'dart:convert';
 +import 'dart:io';
 +import 'dart:typed_data';
@@ -13211,6 +13228,7 @@ index 0000000..f3e5419
 +import 'profiles/profile_runtime.dart';
 +import 'profiles/profile_scope.dart';
 +import 'preview_playback_settings.dart';
++import 'lite_preview_cache_index.dart';
 +
 +String previewCacheKey(PlaylistEntry entry, int clipMs, {String? alias}) {
 +  final hash = entry.torrentHash?.trim().toLowerCase();
@@ -13317,12 +13335,13 @@ index 0000000..f3e5419
 +  final int _epoch;
 +  static int _generation = 0;
 +  static final _lock = Lock();
++  static LitePreviewCacheIndex? _index;
++  static ProfileScope? _indexScope;
 +  static const maxClips = 8;
 +  static const maxFrameBytes = 1024 * 1024;
 +  static const maxClipBytes = 6 * 1024 * 1024;
 +  static const maxFrames = 48;
 +  static const maxBytes = 1024 * 1024 * 1024;
-+  static final _name = RegExp(r'^([a-f0-9]{64})_[0-7]$');
 +  static final _key = RegExp(r'^[a-f0-9]{64}$');
 +  bool get _current => _scope == ProfileRuntime.scope.value;
 +  bool get _writable => _current && _epoch == _generation;
@@ -13332,6 +13351,29 @@ index 0000000..f3e5419
 +    if (!_current) throw StateError('Profile changed');
 +    final area = _scope?.storageDirectory(root, 'support') ?? root;
 +    return Directory(p.join(area.path, 'lite-preview-v1'));
++  }
++
++  Future<LitePreviewCacheIndex> _loadIndex(
++    Directory directory, {
++    bool refresh = false,
++  }) async {
++    final existing = _index;
++    if (!refresh &&
++        existing != null &&
++        _indexScope == _scope &&
++        existing.directory.path == directory.path) {
++      return existing;
++    }
++    _index = null;
++    _indexScope = _scope;
++    return _index = await LitePreviewCacheIndex.load(directory);
++  }
++
++  LitePreviewCacheIndex? _activeIndex(Directory directory) {
++    final index = _index;
++    return _indexScope == _scope && index?.directory.path == directory.path
++        ? index
++        : null;
 +  }
 +
 +  static Uint8List? _encode(List<Uint8List> frames) {
@@ -13388,21 +13430,41 @@ index 0000000..f3e5419
 +        if (!_writable || !_key.hasMatch(key)) return clips;
 +        try {
 +          final directory = await _directory();
++          File? newest;
++          DateTime? newestModified;
 +          for (var i = 0; i < maxClips && _writable; i++) {
 +            final file = File(p.join(directory.path, '${key}_$i'));
 +            try {
-+              if (!await file.exists() || await file.length() > maxClipBytes)
++              final stat = await file.stat();
++              if (stat.type != FileSystemEntityType.file) {
++                _activeIndex(directory)?.forget(p.basename(file.path));
 +                continue;
++              }
++              _activeIndex(
++                directory,
++              )?.record(p.basename(file.path), stat.size, stat.modified);
++              if (stat.size > maxClipBytes) continue;
 +              final frames = _decode(await file.readAsBytes());
 +              if (frames.isEmpty) {
 +                await file.delete();
++                _activeIndex(directory)?.forget(p.basename(file.path));
 +                continue;
 +              }
 +              clips[i] = frames;
-+              await file.setLastModified(DateTime.now());
++              if (newestModified == null ||
++                  stat.modified.isAfter(newestModified)) {
++                newest = file;
++                newestModified = stat.modified;
++              }
 +            } catch (_) {
 +              /* A damaged clip does not invalidate its siblings. */
 +            }
++          }
++          // LRU operates by preview group; touching every clip is redundant.
++          if (newest != null && _writable) {
++            final now = DateTime.now();
++            await newest.setLastModified(now);
++            _activeIndex(directory)?.touch(p.basename(newest.path), now);
 +          }
 +        } catch (_) {
 +          /* Disk failure is a cache miss, not a playback failure. */
@@ -13420,17 +13482,27 @@ index 0000000..f3e5419
 +        try {
 +          final directory = await _directory();
 +          await directory.create(recursive: true);
++          final storage = await _loadIndex(directory);
 +          if (!_writable) return false;
 +          final file = File(p.join(directory.path, '${key}_$index'));
 +          temp = File('${file.path}.tmp');
 +          await temp.writeAsBytes(data, flush: true);
 +          if (!_writable) return false;
 +          await temp.rename(file.path);
++          storage.record(p.basename(file.path), data.length, DateTime.now());
 +          try {
-+            await _prune(directory, key);
-+          } catch (_) {}
++            await storage.prune(
++              maxBytes: maxBytes,
++              keep: key,
++              writable: () => _writable,
++            );
++          } catch (_) {
++            // Reconcile from disk next time if an eviction failed.
++            _index = null;
++          }
 +          return _writable;
 +        } catch (_) {
++          _index = null;
 +          return false;
 +        } finally {
 +          try {
@@ -13439,48 +13511,11 @@ index 0000000..f3e5419
 +        }
 +      });
 +
-+  Future<List<File>> _files(Directory directory) async {
-+    if (!await directory.exists()) return [];
-+    return (await directory.list(followLinks: false).toList())
-+        .whereType<File>()
-+        .where((file) => _name.hasMatch(p.basename(file.path)))
-+        .toList();
-+  }
-+
-+  Future<void> _prune(Directory directory, String keep) async {
-+    final files = await _files(directory);
-+    final groups = <String, List<({File file, FileStat stat})>>{};
-+    var bytes = 0;
-+    for (final file in files) {
-+      final stat = await file.stat();
-+      bytes += stat.size;
-+      final key = _name.firstMatch(p.basename(file.path))!.group(1)!;
-+      (groups[key] ??= []).add((file: file, stat: stat));
-+    }
-+    if (bytes <= maxBytes) return;
-+    DateTime recent(String key) => groups[key]!
-+        .map((e) => e.stat.modified)
-+        .reduce((a, b) => a.isAfter(b) ? a : b);
-+    final keys = groups.keys.where((key) => key != keep).toList()
-+      ..sort((a, b) => recent(a).compareTo(recent(b)));
-+    for (final key in keys) {
-+      if (bytes <= maxBytes || !_writable) break;
-+      for (final e in groups[key]!) {
-+        await e.file.delete();
-+        bytes -= e.stat.size;
-+      }
-+    }
-+  }
-+
 +  Future<PreviewCacheStats> stats() => _lock.synchronized(() async {
-+    var bytes = 0;
-+    final keys = <String>{};
-+    for (final file in await _files(await _directory())) {
-+      bytes += await file.length();
-+      keys.add(_name.firstMatch(p.basename(file.path))!.group(1)!);
-+    }
++    // Settings displays an exact on-disk count, not an estimated total.
++    final index = await _loadIndex(await _directory(), refresh: true);
 +    if (!_current) throw StateError('Profile changed');
-+    return PreviewCacheStats(keys.length, bytes);
++    return PreviewCacheStats(index.count, index.bytes);
 +  });
 +
 +  Future<void> remove(String key) => _lock.synchronized(() async {
@@ -13489,6 +13524,7 @@ index 0000000..f3e5419
 +    for (var i = 0; i < maxClips; i++) {
 +      final file = File(p.join(directory.path, '${key}_$i'));
 +      if (await file.exists()) await file.delete();
++      _activeIndex(directory)?.forget(p.basename(file.path));
 +    }
 +  });
 +
@@ -13496,8 +13532,95 @@ index 0000000..f3e5419
 +    final directory = await _directory();
 +    if (!_current) throw StateError('Profile changed');
 +    _generation++;
++    _index = null;
 +    if (await directory.exists()) await directory.delete(recursive: true);
 +  });
++}
+diff --git a/lib/services/lite_preview_cache_index.dart b/lib/services/lite_preview_cache_index.dart
+new file mode 100644
+index 0000000..34a3f49
+--- /dev/null
++++ b/lib/services/lite_preview_cache_index.dart
+@@ -0,0 +1,80 @@
++import 'dart:io';
++
++/// In-memory accounting for one cache directory. Loaded once from disk, then
++/// maintained under the cache's shared lock. Files remain the source of truth.
++class LitePreviewCacheIndex {
++  LitePreviewCacheIndex._(this.directory);
++
++  final Directory directory;
++  static final name = RegExp(r'^([a-f0-9]{64})_[0-7]$');
++  final _entries = <String, ({int bytes, DateTime modified})>{};
++  int _bytes = 0;
++
++  int get bytes => _bytes;
++  int get count => _entries.keys
++      .map((file) => name.firstMatch(file)!.group(1)!)
++      .toSet()
++      .length;
++
++  static Future<LitePreviewCacheIndex> load(Directory directory) async {
++    final index = LitePreviewCacheIndex._(directory);
++    if (!await directory.exists()) return index;
++    await for (final entity in directory.list(followLinks: false)) {
++      final file = entity.uri.pathSegments.last;
++      if (entity is! File || !name.hasMatch(file)) continue;
++      final stat = await entity.stat();
++      if (stat.type == FileSystemEntityType.file) {
++        index.record(file, stat.size, stat.modified);
++      }
++    }
++    return index;
++  }
++
++  void record(String file, int bytes, DateTime modified) {
++    forget(file);
++    _entries[file] = (bytes: bytes, modified: modified);
++    _bytes += bytes;
++  }
++
++  void forget(String file) {
++    _bytes -= _entries.remove(file)?.bytes ?? 0;
++  }
++
++  void touch(String file, DateTime modified) {
++    final entry = _entries[file];
++    if (entry != null) record(file, entry.bytes, modified);
++  }
++
++  /// Evict complete groups in LRU order, always protecting the active key.
++  /// No filesystem traversal is necessary, even when pruning at the limit.
++  Future<void> prune({
++    required int maxBytes,
++    required String keep,
++    required bool Function() writable,
++  }) async {
++    if (bytes <= maxBytes) return;
++    final groups = <String, List<String>>{};
++    final recent = <String, DateTime>{};
++    for (final entry in _entries.entries) {
++      final key = name.firstMatch(entry.key)!.group(1)!;
++      if (key == keep) continue;
++      (groups[key] ??= []).add(entry.key);
++      final previous = recent[key];
++      final modified = entry.value.modified;
++      if (previous == null || modified.isAfter(previous)) {
++        recent[key] = modified;
++      }
++    }
++    final oldest = groups.keys.toList()
++      ..sort((a, b) => recent[a]!.compareTo(recent[b]!));
++    for (final key in oldest) {
++      if (bytes <= maxBytes || !writable()) break;
++      for (final file in groups[key]!) {
++        if (!writable()) return;
++        final entry = File.fromUri(directory.uri.resolve(file));
++        if (await entry.exists()) await entry.delete();
++        forget(file);
++      }
++    }
++  }
 +}
 diff --git a/lib/services/mdblist/mdblist_discover_source.dart b/lib/services/mdblist/mdblist_discover_source.dart
 index df0f790..ac485ef 100644
@@ -16072,10 +16195,37 @@ index ade9ba7..00a6aa5 100644
            // When a parent hands a TIGHT width (an equal-width filter column —
            // see SeeAllFilterBar's TV single row), fill it and pin the chevron to
 diff --git a/packages/media_kit_patched/lib/src/player/native/player/real.dart b/packages/media_kit_patched/lib/src/player/native/player/real.dart
-index adeed66..d6935bc 100644
+index adeed66..0d2c994 100644
 --- a/packages/media_kit_patched/lib/src/player/native/player/real.dart
 +++ b/packages/media_kit_patched/lib/src/player/native/player/real.dart
-@@ -1169,7 +1169,8 @@ class NativePlayer extends PlatformPlayer {
+@@ -31,6 +31,8 @@ import 'package:media_kit/src/player/native/core/initializer.dart';
+ import 'package:media_kit/src/player/native/core/native_library.dart';
+ import 'package:media_kit/src/player/native/utils/android_asset_loader.dart';
+ import 'package:media_kit/src/player/native/utils/android_helper.dart';
++import 'package:media_kit/src/player/native/utils/apple_preview_jpeg.dart';
++import 'package:media_kit/src/player/native/utils/preview_capture_worker.dart';
+ import 'package:media_kit/src/player/native/utils/isolates.dart';
+ import 'package:media_kit/src/player/native/utils/native_player_disposal.dart';
+ import 'package:media_kit/src/player/native/utils/native_reference_holder.dart';
+@@ -86,6 +88,8 @@ void nativeEnsureInitialized({String? libmpv}) {
+ ///
+ /// {@endtemplate}
+ class NativePlayer extends PlatformPlayer {
++  PreviewCaptureWorker<_ScreenshotData, Uint8List?>? _previewCaptureWorker;
++
+   /// {@macro native_player}
+   NativePlayer({required super.configuration})
+       : mpv = generated.MPV(DynamicLibrary.open(NativeLibrary.path)) {
+@@ -107,6 +111,8 @@ class NativePlayer extends PlatformPlayer {
+       await waitForPlayerInitialization;
+       await waitForVideoControllerInitializationIfAttached;
+ 
++      _previewCaptureWorker?.close();
++      _previewCaptureWorker = null;
+       await NativeReferenceHolder.instance.remove(ctx);
+       await stop(notify: false, synchronized: false);
+ 
+@@ -1169,7 +1175,8 @@ class NativePlayer extends PlatformPlayer {
    Future<Uint8List?> screenshot(
        {String? format = 'image/jpeg',
        bool synchronized = true,
@@ -16085,15 +16235,42 @@ index adeed66..d6935bc 100644
      Future<Uint8List?> function() async {
        if (![
          'image/jpeg',
-@@ -1196,6 +1197,7 @@ class NativePlayer extends PlatformPlayer {
-           NativeLibrary.path,
-           format,
-           includeLibassSubtitles,
-+          maxWidth,
-         ),
+@@ -1189,15 +1196,26 @@ class NativePlayer extends PlatformPlayer {
+       await waitForPlayerInitialization;
+       await waitForVideoControllerInitializationIfAttached;
+ 
+-      return compute(
+-        _screenshot,
+-        _ScreenshotData(
+-          ctx.address,
+-          NativeLibrary.path,
+-          format,
+-          includeLibassSubtitles,
+-        ),
++      final data = _ScreenshotData(
++        ctx.address,
++        NativeLibrary.path,
++        format,
++        includeLibassSubtitles,
++        maxWidth,
        );
++      // Keep ordinary screenshots and explicitly unsynchronized callers on
++      // their existing path. Preview calls hold this player's native lock.
++      if (synchronized && format == 'image/jpeg' && maxWidth != null) {
++        final worker = _previewCaptureWorker ??=
++            PreviewCaptureWorker<_ScreenshotData, Uint8List?>(_screenshot);
++        try {
++          return await worker.run(data);
++        } catch (_) {
++          worker.close();
++          _previewCaptureWorker = null;
++        }
++      }
++      return compute(_screenshot, data);
      }
-@@ -2799,12 +2801,14 @@ class _ScreenshotData {
+ 
+     if (synchronized) {
+@@ -2799,12 +2817,14 @@ class _ScreenshotData {
    final String lib;
    final String? format;
    final bool includeLibassSubtitles;
@@ -16108,7 +16285,7 @@ index adeed66..d6935bc 100644
    );
  }
  
-@@ -2828,7 +2832,7 @@ Uint8List? _screenshot(_ScreenshotData data) {
+@@ -2828,105 +2848,124 @@ Uint8List? _screenshot(_ScreenshotData data) {
    final pointers = args.map<Pointer<Utf8>>((e) {
      return e.toNativeUtf8();
    }).toList();
@@ -16117,39 +16294,530 @@ index adeed66..d6935bc 100644
    for (int i = 0; i < args.length; i++) {
      arr[i] = pointers[i];
    }
-@@ -2877,14 +2881,19 @@ Uint8List? _screenshot(_ScreenshotData data) {
-       switch (format) {
-         case 'image/jpeg':
-           {
-+            // Sample a bounded image for small, repeated preview grabs.
-+            // The default preserves the original full-resolution screenshot.
-+            final limit = data.maxWidth;
-+            final width = limit != null && limit > 0 && limit < w ? limit : w;
-+            final height = (h * width / w).round().clamp(1, h).toInt();
-             final pixels = Image(
+-  mpv.mpv_command_ret(
+-    ctx,
+-    arr.cast(),
+-    result.cast(),
+-  );
+-
+-  Uint8List? image;
++  try {
++    mpv.mpv_command_ret(
++      ctx,
++      arr.cast(),
++      result.cast(),
++    );
+ 
+-  if (result.ref.format == generated.mpv_format.MPV_FORMAT_NODE_MAP) {
+-    int? w, h, stride;
+-    Uint8List? bytes;
++    Uint8List? image;
++
++    if (result.ref.format == generated.mpv_format.MPV_FORMAT_NODE_MAP) {
++      int? w, h, stride;
++      Uint8List? bytes;
++      Pointer<Uint8>? rawPixels;
++
++      final map = result.ref.u.list;
++      for (int i = 0; i < map.ref.num; i++) {
++        final key = map.ref.keys[i].cast<Utf8>().toDartString();
++        final value = map.ref.values[i];
++        switch (value.format) {
++          case generated.mpv_format.MPV_FORMAT_INT64:
++            switch (key) {
++              case 'w':
++                w = value.u.int64;
++                break;
++              case 'h':
++                h = value.u.int64;
++                break;
++              case 'stride':
++                stride = value.u.int64;
++                break;
++            }
++            break;
++          case generated.mpv_format.MPV_FORMAT_BYTE_ARRAY:
++            switch (key) {
++              case 'data':
++                final data = value.u.ba.ref.data.cast<Uint8>();
++                rawPixels = data;
++                bytes = data.asTypedList(value.u.ba.ref.size);
++                break;
++            }
++            break;
++        }
++      }
+ 
+-    final map = result.ref.u.list;
+-    for (int i = 0; i < map.ref.num; i++) {
+-      final key = map.ref.keys[i].cast<Utf8>().toDartString();
+-      final value = map.ref.values[i];
+-      switch (value.format) {
+-        case generated.mpv_format.MPV_FORMAT_INT64:
+-          switch (key) {
+-            case 'w':
+-              w = value.u.int64;
+-              break;
+-            case 'h':
+-              h = value.u.int64;
+-              break;
+-            case 'stride':
+-              stride = value.u.int64;
++      if (w != null && h != null && stride != null && bytes != null) {
++        switch (format) {
++          case 'image/jpeg':
++            {
++              // Sample a bounded image for small, repeated preview grabs.
++              // The default preserves the original full-resolution screenshot.
++              final limit = data.maxWidth;
++              if (limit != null && rawPixels != null) {
++                image = encodeApplePreviewJpeg(
++                  rawPixels,
++                  bytes.length,
++                  w,
++                  h,
++                  stride,
++                  limit,
++                );
++                if (image != null) break;
++              }
++              final width = limit != null && limit > 0 && limit < w ? limit : w;
++              final height = (h * width / w).round().clamp(1, h).toInt();
++              final pixels = Image(
++                width: width,
++                height: height,
++                numChannels: 3,
++              );
++              for (final pixel in pixels) {
++                final x = pixel.x * w ~/ width;
++                final y = pixel.y * h ~/ height;
++                final i = (y * stride) + (x * 4);
++                pixel.b = bytes[i];
++                pixel.g = bytes[i + 1];
++                pixel.r = bytes[i + 2];
++              }
++              image = encodeJpg(pixels);
+               break;
+-          }
+-          break;
+-        case generated.mpv_format.MPV_FORMAT_BYTE_ARRAY:
+-          switch (key) {
+-            case 'data':
+-              final data = value.u.ba.ref.data.cast<Uint8>();
+-              bytes = data.asTypedList(value.u.ba.ref.size);
++            }
++          case 'image/png':
++            {
++              final pixels = Image(
++                width: w,
++                height: h,
++                numChannels: 3,
++              );
++              for (final pixel in pixels) {
++                final x = pixel.x;
++                final y = pixel.y;
++                final i = (y * stride) + (x * 4);
++                pixel.b = bytes[i];
++                pixel.g = bytes[i + 1];
++                pixel.r = bytes[i + 2];
++              }
++              image = encodePng(pixels);
+               break;
+-          }
+-          break;
+-      }
+-    }
+-
+-    if (w != null && h != null && stride != null && bytes != null) {
+-      switch (format) {
+-        case 'image/jpeg':
+-          {
+-            final pixels = Image(
 -              width: w,
 -              height: h,
-+              width: width,
-+              height: height,
-               numChannels: 3,
-             );
-             for (final pixel in pixels) {
+-              numChannels: 3,
+-            );
+-            for (final pixel in pixels) {
 -              final x = pixel.x;
 -              final y = pixel.y;
-+              final x = pixel.x * w ~/ width;
-+              final y = pixel.y * h ~/ height;
-               final i = (y * stride) + (x * 4);
-               pixel.b = bytes[i];
-               pixel.g = bytes[i + 1];
-@@ -2913,7 +2922,7 @@ Uint8List? _screenshot(_ScreenshotData data) {
-           }
-         case null:
-           {
+-              final i = (y * stride) + (x * 4);
+-              pixel.b = bytes[i];
+-              pixel.g = bytes[i + 1];
+-              pixel.r = bytes[i + 2];
+             }
+-            image = encodeJpg(pixels);
+-            break;
+-          }
+-        case 'image/png':
+-          {
+-            final pixels = Image(
+-              width: w,
+-              height: h,
+-              numChannels: 3,
+-            );
+-            for (final pixel in pixels) {
+-              final x = pixel.x;
+-              final y = pixel.y;
+-              final i = (y * stride) + (x * 4);
+-              pixel.b = bytes[i];
+-              pixel.g = bytes[i + 1];
+-              pixel.r = bytes[i + 2];
++          case null:
++            {
++              image = Uint8List.fromList(bytes);
++              break;
+             }
+-            image = encodePng(pixels);
+-            break;
+-          }
+-        case null:
+-          {
 -            image = bytes;
-+            image = Uint8List.fromList(bytes);
-             break;
-           }
+-            break;
+-          }
++        }
        }
+     }
+-  }
+ 
+-  pointers.forEach(calloc.free);
+-  mpv.mpv_free_node_contents(result.cast());
+-
+-  calloc.free(arr);
+-  calloc.free(result.cast());
+-
+-  return image;
++    return image;
++  } finally {
++    pointers.forEach(calloc.free);
++    mpv.mpv_free_node_contents(result.cast());
++    calloc.free(arr);
++    calloc.free(result.cast());
++  }
+ }
+ 
+ // --------------------------------------------------
+diff --git a/packages/media_kit_patched/lib/src/player/native/utils/apple_preview_jpeg.dart b/packages/media_kit_patched/lib/src/player/native/utils/apple_preview_jpeg.dart
+new file mode 100644
+index 0000000..e7ad697
+--- /dev/null
++++ b/packages/media_kit_patched/lib/src/player/native/utils/apple_preview_jpeg.dart
+@@ -0,0 +1,220 @@
++// Native ImageIO JPEG encoding for small preview frames. No UIKit/main-thread
++// work or additional plugin is needed. The caller owns the source bytes.
++import 'dart:ffi';
++import 'dart:io';
++import 'dart:typed_data';
++
++import 'package:media_kit/ffi/ffi.dart';
++
++final class _CGPoint extends Struct {
++  @Double()
++  external double x;
++  @Double()
++  external double y;
++}
++
++final class _CGSize extends Struct {
++  @Double()
++  external double width;
++  @Double()
++  external double height;
++}
++
++final class _CGRect extends Struct {
++  external _CGPoint origin;
++  external _CGSize size;
++}
++
++typedef _Ref = Pointer<Void>;
++
++/// Use the original Dart encoder if a framework cannot be loaded, a native
++/// allocation fails, or the platform is not supported Apple hardware. No cache format changes.
++Uint8List? encodeApplePreviewJpeg(
++  Pointer<Uint8> pixels,
++  int sourceLength,
++  int width,
++  int height,
++  int stride,
++  int maxWidth,
++) {
++  if ((!Platform.isIOS && !Platform.isMacOS) ||
++      _unavailable ||
++      pixels == nullptr ||
++      width <= 0 ||
++      height <= 0 ||
++      stride < width * 4 ||
++      sourceLength < stride * height ||
++      maxWidth <= 0) {
++    return null;
++  }
++  try {
++    return (_encoder ??= _AppleEncoder()).encode(
++      pixels,
++      width,
++      height,
++      stride,
++      maxWidth,
++    );
++  } catch (_) {
++    // Avoid repeated failed framework lookups on every frame in this worker.
++    _unavailable = true;
++    return null;
++  }
++}
++
++_AppleEncoder? _encoder;
++bool _unavailable = false;
++
++class _AppleEncoder {
++  static DynamicLibrary _framework(String name) =>
++      DynamicLibrary.open('/System/Library/Frameworks/$name.framework/$name');
++
++  final _cf = _framework('CoreFoundation');
++  final _cg = _framework('CoreGraphics');
++  final _io = _framework('ImageIO');
++
++  late final _release =
++      _cf.lookupFunction<Void Function(_Ref), void Function(_Ref)>('CFRelease');
++  // Borrow mpv's buffer without copying a full-resolution frame. It remains
++  // alive until this synchronous encoding returns and every CG ref is released.
++  late final _data = _cf.lookupFunction<
++      _Ref Function(_Ref, Pointer<Uint8>, IntPtr, _Ref),
++      _Ref Function(
++          _Ref, Pointer<Uint8>, int, _Ref)>('CFDataCreateWithBytesNoCopy');
++  late final _noFree = _cf.lookup<_Ref>('kCFAllocatorNull').value;
++  late final _mutableData =
++      _cf.lookupFunction<_Ref Function(_Ref, IntPtr), _Ref Function(_Ref, int)>(
++          'CFDataCreateMutable');
++  late final _dataLength =
++      _cf.lookupFunction<IntPtr Function(_Ref), int Function(_Ref)>(
++          'CFDataGetLength');
++  late final _dataBytes = _cf.lookupFunction<Pointer<Uint8> Function(_Ref),
++      Pointer<Uint8> Function(_Ref)>('CFDataGetBytePtr');
++  late final _string = _cf.lookupFunction<
++      _Ref Function(_Ref, Pointer<Utf8>, Uint32),
++      _Ref Function(_Ref, Pointer<Utf8>, int)>('CFStringCreateWithCString');
++  late final _number = _cf.lookupFunction<
++      _Ref Function(_Ref, IntPtr, Pointer<Void>),
++      _Ref Function(_Ref, int, Pointer<Void>)>('CFNumberCreate');
++  late final _dictionary = _cf.lookupFunction<
++      _Ref Function(_Ref, Pointer<_Ref>, Pointer<_Ref>, IntPtr, _Ref, _Ref),
++      _Ref Function(_Ref, Pointer<_Ref>, Pointer<_Ref>, int, _Ref,
++          _Ref)>('CFDictionaryCreate');
++  late final _keyCallbacks =
++      _cf.lookup<Uint8>('kCFTypeDictionaryKeyCallBacks').cast<Void>();
++  late final _valueCallbacks =
++      _cf.lookup<Uint8>('kCFTypeDictionaryValueCallBacks').cast<Void>();
++  late final _qualityKey =
++      _io.lookup<_Ref>('kCGImageDestinationLossyCompressionQuality').value;
++
++  late final _rgb = _cg.lookupFunction<_Ref Function(), _Ref Function()>(
++      'CGColorSpaceCreateDeviceRGB');
++  late final _releaseSpace =
++      _cg.lookupFunction<Void Function(_Ref), void Function(_Ref)>(
++          'CGColorSpaceRelease');
++  late final _provider =
++      _cg.lookupFunction<_Ref Function(_Ref), _Ref Function(_Ref)>(
++          'CGDataProviderCreateWithCFData');
++  late final _releaseProvider =
++      _cg.lookupFunction<Void Function(_Ref), void Function(_Ref)>(
++          'CGDataProviderRelease');
++  late final _image = _cg.lookupFunction<
++      _Ref Function(UintPtr, UintPtr, UintPtr, UintPtr, UintPtr, _Ref, Uint32,
++          _Ref, Pointer<Double>, Bool, Int32),
++      _Ref Function(int, int, int, int, int, _Ref, int, _Ref, Pointer<Double>,
++          bool, int)>('CGImageCreate');
++  late final _releaseImage =
++      _cg.lookupFunction<Void Function(_Ref), void Function(_Ref)>(
++          'CGImageRelease');
++  late final _context = _cg.lookupFunction<
++      _Ref Function(_Ref, UintPtr, UintPtr, UintPtr, UintPtr, _Ref, Uint32),
++      _Ref Function(
++          _Ref, int, int, int, int, _Ref, int)>('CGBitmapContextCreate');
++  late final _releaseContext =
++      _cg.lookupFunction<Void Function(_Ref), void Function(_Ref)>(
++          'CGContextRelease');
++  late final _draw = _cg.lookupFunction<Void Function(_Ref, _CGRect, _Ref),
++      void Function(_Ref, _CGRect, _Ref)>('CGContextDrawImage');
++  late final _interpolate =
++      _cg.lookupFunction<Void Function(_Ref, Int32), void Function(_Ref, int)>(
++          'CGContextSetInterpolationQuality');
++  late final _contextImage =
++      _cg.lookupFunction<_Ref Function(_Ref), _Ref Function(_Ref)>(
++          'CGBitmapContextCreateImage');
++
++  late final _destination = _io.lookupFunction<
++      _Ref Function(_Ref, _Ref, UintPtr, _Ref),
++      _Ref Function(_Ref, _Ref, int, _Ref)>('CGImageDestinationCreateWithData');
++  late final _add = _io.lookupFunction<Void Function(_Ref, _Ref, _Ref),
++      void Function(_Ref, _Ref, _Ref)>('CGImageDestinationAddImage');
++  late final _finalize =
++      _io.lookupFunction<Bool Function(_Ref), bool Function(_Ref)>(
++          'CGImageDestinationFinalize');
++
++  // Little-endian BGRX (mpv screenshot-raw), ignoring the unused alpha byte.
++  static const _bgrx =
++      0x2000 | 6; // kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst
++
++  Uint8List? encode(
++      Pointer<Uint8> pixels, int width, int height, int stride, int limit) {
++    final cleanup = <void Function()>[];
++    _Ref retain(_Ref ref, void Function(_Ref) release) {
++      if (ref == nullptr) throw StateError('Native preview allocation failed');
++      cleanup.add(() => release(ref));
++      return ref;
++    }
++
++    try {
++      final space = retain(_rgb(), _releaseSpace);
++      final raw =
++          retain(_data(nullptr, pixels, stride * height, _noFree), _release);
++      final provider = retain(_provider(raw), _releaseProvider);
++      var image = retain(
++          _image(width, height, 8, 32, stride, space, _bgrx, provider, nullptr,
++              true, 0),
++          _releaseImage);
++      if (width > limit) {
++        final targetHeight =
++            (height * limit / width).round().clamp(1, height).toInt();
++        final context = retain(
++            _context(nullptr, limit, targetHeight, 8, limit * 4, space, _bgrx),
++            _releaseContext);
++        final rect = calloc<_CGRect>();
++        cleanup.add(() => calloc.free(rect));
++        rect.ref.size.width = limit.toDouble();
++        rect.ref.size.height = targetHeight.toDouble();
++        _interpolate(context, 3); // high-quality native scaling
++        _draw(context, rect.ref, image);
++        image = retain(_contextImage(context), _releaseImage);
++      }
++
++      final output = retain(_mutableData(nullptr, 0), _release);
++      final jpeg = 'public.jpeg'.toNativeUtf8();
++      cleanup.add(() => calloc.free(jpeg));
++      final type = retain(_string(nullptr, jpeg, 0x08000100), _release);
++      final destination =
++          retain(_destination(output, type, 1, nullptr), _release);
++      final quality = calloc<Double>();
++      cleanup.add(() => calloc.free(quality));
++      quality.value = 1.0; // preserve the old encoder's full-quality setting
++      final number = retain(_number(nullptr, 13, quality.cast()), _release);
++      final keys = calloc<_Ref>()..value = _qualityKey;
++      cleanup.add(() => calloc.free(keys));
++      final values = calloc<_Ref>()..value = number;
++      cleanup.add(() => calloc.free(values));
++      final options = retain(
++          _dictionary(nullptr, keys, values, 1, _keyCallbacks, _valueCallbacks),
++          _release);
++      _add(destination, image, options);
++      if (!_finalize(destination)) return null;
++      final length = _dataLength(output);
++      final bytes = _dataBytes(output);
++      if (length <= 0 || bytes == nullptr) return null;
++      return Uint8List.fromList(bytes.asTypedList(length));
++    } finally {
++      for (final release in cleanup.reversed) {
++        release();
++      }
++    }
++  }
++}
+diff --git a/packages/media_kit_patched/lib/src/player/native/utils/preview_capture_worker.dart b/packages/media_kit_patched/lib/src/player/native/utils/preview_capture_worker.dart
+new file mode 100644
+index 0000000..0379671
+--- /dev/null
++++ b/packages/media_kit_patched/lib/src/player/native/utils/preview_capture_worker.dart
+@@ -0,0 +1,89 @@
++import 'dart:async';
++import 'dart:isolate';
++
++/// Reuse an isolate for a player's bounded preview captures. Calls are
++/// serialized by the NativePlayer lock; no native handles outlive disposal.
++class PreviewCaptureWorker<Q, R> {
++  PreviewCaptureWorker(this._capture);
++  final R Function(Q) _capture;
++  ReceivePort? _events;
++  Future<SendPort>? _ready;
++  Isolate? _isolate;
++  Completer<R>? _pending;
++  bool _closed = false;
++
++  Future<SendPort> _start() async {
++    final ready = Completer<SendPort>();
++    final events = _events = ReceivePort();
++    events.listen((message) {
++      if (message is SendPort) {
++        if (!ready.isCompleted) ready.complete(message);
++      } else if (message == null) {
++        final error = StateError('Preview capture worker exited');
++        if (!ready.isCompleted) ready.completeError(error);
++        if (_pending?.isCompleted == false) _pending!.completeError(error);
++        _closed = true;
++        events.close();
++      } else if (message is List && message.first == true) {
++        if (_pending?.isCompleted == false) {
++          _pending!.complete(message[1] as R);
++        }
++      } else {
++        final error = StateError('Preview capture failed: ${message[1]}');
++        if (_pending?.isCompleted == false) _pending!.completeError(error);
++      }
++    });
++    try {
++      _isolate = await Isolate.spawn(
++        _captureLoop<Q, R>,
++        (events.sendPort, _capture),
++        onExit: events.sendPort,
++        debugName: 'media_kit: preview capture',
++      );
++    } catch (_) {
++      events.close();
++      _closed = true;
++      rethrow;
++    }
++    return ready.future;
++  }
++
++  Future<R> run(Q input) async {
++    if (_closed || _pending != null) {
++      throw StateError('Preview capture worker unavailable');
++    }
++    final port = await (_ready ??= _start());
++    if (_closed || _pending != null) {
++      throw StateError('Preview capture worker unavailable');
++    }
++    final pending = _pending = Completer<R>();
++    try {
++      port.send(input);
++      return await pending.future;
++    } finally {
++      _pending = null;
++    }
++  }
++
++  /// Called only after the player lock has drained outstanding captures.
++  void close() {
++    _closed = true;
++    _isolate?.kill(priority: Isolate.immediate);
++    _events?.close();
++    _isolate = null;
++    _events = null;
++  }
++}
++
++void _captureLoop<Q, R>((SendPort, R Function(Q)) config) {
++  final (reply, capture) = config;
++  final requests = ReceivePort();
++  reply.send(requests.sendPort);
++  requests.listen((message) {
++    try {
++      reply.send([true, capture(message as Q)]);
++    } catch (e) {
++      reply.send([false, e.toString()]);
++    }
++  });
++}
 diff --git a/packages/media_kit_patched/lib/src/player/platform_player.dart b/packages/media_kit_patched/lib/src/player/platform_player.dart
 index 6474015..5b35835 100644
 --- a/packages/media_kit_patched/lib/src/player/platform_player.dart
@@ -16586,6 +17254,125 @@ index 0000000..3e5e7c4
 +    final shuffle = LiteDiscoverShuffle(500, seed: 1);
 +    expect(shuffle.apply([item(1), item(2)]).length, 2);
 +  });
++}
+diff --git a/test/features/discover/lite_preview_performance_test.dart b/test/features/discover/lite_preview_performance_test.dart
+new file mode 100644
+index 0000000..5e0e22c
+--- /dev/null
++++ b/test/features/discover/lite_preview_performance_test.dart
+@@ -0,0 +1,113 @@
++import 'dart:ffi';
++import 'dart:io';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:image/image.dart' as img;
++import 'package:media_kit/ffi/ffi.dart';
++import 'package:media_kit/src/player/native/utils/apple_preview_jpeg.dart';
++import 'package:media_kit/src/player/native/utils/preview_capture_worker.dart';
++import 'package:debrify/services/lite_preview_cache_index.dart';
++
++int _capture(int value) {
++  if (value < 0) throw StateError('capture failed');
++  return value * 2;
++}
++
++void main() {
++  test(
++    'capture worker handles repeated requests and recoverable errors',
++    () async {
++      final worker = PreviewCaptureWorker<int, int>(_capture);
++      addTearDown(worker.close);
++      for (var i = 0; i < 20; i++) {
++        expect(await worker.run(i), i * 2);
++      }
++      await expectLater(worker.run(-1), throwsStateError);
++      expect(await worker.run(8), 16);
++      worker.close();
++      await expectLater(worker.run(2), throwsStateError);
++    },
++  );
++
++  test(
++    'cache accounting replaces files, touches groups and evicts oldest',
++    () async {
++      final temp = await Directory.systemTemp.createTemp('preview-index');
++      addTearDown(() => temp.delete(recursive: true));
++      final a = 'a' * 64, b = 'b' * 64, c = 'c' * 64;
++      Future<void> write(String file, int size, int day) async {
++        final f = File.fromUri(temp.uri.resolve(file));
++        await f.writeAsBytes(List.filled(size, 1));
++        await f.setLastModified(DateTime(2024, 1, day));
++      }
++
++      await write('${a}_0', 10, 1);
++      await write('${a}_1', 10, 1);
++      await write('${b}_0', 15, 2);
++      await write('ignore.tmp', 99, 1);
++      final index = await LitePreviewCacheIndex.load(temp);
++      expect(index.bytes, 35);
++      expect(index.count, 2);
++
++      await write('${a}_0', 12, 4);
++      index.record('${a}_0', 12, DateTime(2024, 1, 4));
++      expect(index.bytes, 37);
++      index.touch('${a}_1', DateTime(2024, 1, 5));
++      await write('${c}_0', 20, 6);
++      index.record('${c}_0', 20, DateTime(2024, 1, 6));
++      await index.prune(maxBytes: 45, keep: c, writable: () => true);
++      expect(index.bytes, 42);
++      expect(index.count, 2);
++      expect(await File.fromUri(temp.uri.resolve('${b}_0')).exists(), isFalse);
++      expect(await File.fromUri(temp.uri.resolve('${a}_1')).exists(), isTrue);
++      expect(
++        await File.fromUri(temp.uri.resolve('ignore.tmp')).exists(),
++        isTrue,
++      );
++
++      await File.fromUri(temp.uri.resolve('${a}_0')).delete();
++      index.forget('${a}_0');
++      expect(index.bytes, 30);
++      expect((await LitePreviewCacheIndex.load(temp)).bytes, 30);
++    },
++  );
++
++  test(
++    'Apple ImageIO encodes a correctly sized and oriented JPEG',
++    () {
++      const width = 48, height = 32, stride = width * 4;
++      final raw = calloc<Uint8>(stride * height);
++      try {
++        final data = raw.asTypedList(stride * height);
++        for (var y = 0; y < height; y++) {
++          for (var x = 0; x < width; x++) {
++            final offset = y * stride + x * 4;
++            // BGRX: red top half, blue bottom half.
++            data[offset] = y < height ~/ 2 ? 0 : 255;
++            data[offset + 2] = y < height ~/ 2 ? 255 : 0;
++          }
++        }
++        final jpeg = encodeApplePreviewJpeg(
++          raw,
++          data.length,
++          width,
++          height,
++          stride,
++          24,
++        );
++        expect(jpeg, isNotNull);
++        final decoded = img.decodeJpg(jpeg!);
++        expect(decoded, isNotNull);
++        expect(decoded!.width, 24);
++        expect(decoded.height, 16);
++        final top = decoded.getPixel(12, 3);
++        final bottom = decoded.getPixel(12, 12);
++        expect(top.r, greaterThan(top.b));
++        expect(bottom.b, greaterThan(bottom.r));
++      } finally {
++        calloc.free(raw);
++      }
++    },
++    skip: !Platform.isMacOS,
++  );
 +}
 diff --git a/test/features/discover/lite_v39_test.dart b/test/features/discover/lite_v39_test.dart
 new file mode 100644

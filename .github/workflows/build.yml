@@ -101,7 +101,7 @@ jobs:
         run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_controls_test.dart test/features/torbox_downloads/lite_torbox_cached_library_test.dart
       - name: Lite ordered and resumable preview-cache, saved-scan names and release-date tests
         working-directory: upstream
-        run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_v39_test.dart
+        run: flutter test --dart-define=DEBRIFY_LITE=true test/features/discover/lite_v39_test.dart test/features/discover/lite_preview_performance_test.dart
       - name: Run current-file download regression tests
         working-directory: upstream
         run: flutter test test/features/video_player/current_file_download_test.dart
@@ -288,13 +288,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
           cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
           cd "$RUNNER_TEMP/debrify-package"
-          zip -qry Debrify-Lite-v45.ipa Payload
-          unzip -tq Debrify-Lite-v45.ipa
+          zip -qry Debrify-Lite-v46.ipa Payload
+          unzip -tq Debrify-Lite-v46.ipa
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Debrify-Lite-v45
-          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v45.ipa
+          name: Debrify-Lite-v46
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v46.ipa
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
